@@ -1,0 +1,60 @@
+{
+  "_keterangan": "Config rendering generik. Hanya variabel video editing/rendering; tidak ada data cerita. Semua data cerita ada di timeline.json. Urutan menang: argumen command-line > config.json > default code. Ubah hanya untuk case rendering tertentu, mis. resolusi rendah dulu lalu FHD.",
+  "resolution": {
+    "width": 1920,
+    "height": 1080
+  },
+  "fps": 30,
+  "supersample": 1.25,
+  "jobs": 2,
+  "encode": {
+    "segment_crf": 18,
+    "segment_preset": "veryfast",
+    "final_crf": 33,
+    "final_preset": "fast"
+  },
+  "audio": {
+    "bitrate": "256k",
+    "sample_rate": 48000,
+    "loudness_lufs": -16,
+    "true_peak_db": -1,
+    "oneshot_pause_mode": "pause-narration",
+    "oneshot_pause_tail_seconds": 0.35
+  },
+  "subtitle": {
+    "font_size_pt": 46
+  },
+  "transition": {
+    "type": "crossfade",
+    "duration_seconds": 1.2
+  },
+  "sprite_animation_seconds": {
+    "small": 3.8,
+    "medium": 3.2,
+    "large": 4.8
+  },
+  "sprite_stagger_seconds": 1.6,
+  "slide": {
+    "speed_px_s": 64,
+    "continuation": "pingpong",
+    "ease_seconds": 1.2,
+    "reuse_speed_factor": 0.75,
+    "terrain_animation": "reference"
+  },
+  "lighting": {
+    "min_brightness": -0.06,
+    "sprite_min_brightness": -0.03,
+    "gamma_floor": 1.08,
+    "saturation_floor": 0.72,
+    "vignette": "PI/5.5",
+    "indoor_brightness": 0.03,
+    "indoor_gamma": 1.06,
+    "max_brightness": 0.08,
+    "max_gamma": 1.1,
+    "max_saturation": 1.15
+  },
+  "output_dir": "output",
+  "work_dir": "work",
+  "language": "id",
+  "render_mode": "merge"
+}
