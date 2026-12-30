@@ -99,6 +99,67 @@ label tidak dibacakan TTS (teks TTS tanpa label).
 - [latar-ambigu-non-keputusan] latar ambigu di luar keputusan final -> varian interior/exterior per environment.indoor. Alternatif: satu nama ikut mapping room untuk semua scene. Alasan: belum ada keputusan final untuk latar ini; per-env menjaga overlay room sah per scene
 - [sprite-identity-validation] validasi duplikasi sprite dari nama file saja -> sprite_identity(entry): field identity timeline menang atas token nama file. Alternatif: allow_duplicate_sprites per scene (mis. G3 part1 scene20 captain+reader) tanpa memperbaiki renderer. Alasan: captain/reader dua orang beda dengan identity eksplisit; staging sudah memakai entry, validasi/_sprite_close disamakan (fix QC G3 2026-12-28)
 
+## Enhance renderer (Group 14, 2026-12-28)
+
+Peningkatan non-visual: kecepatan, stabilitas audio, checkpoint/resume,
+validasi cepat. Hasil visual/audio tidak berubah (test byte-identik
+membuktikan jalur staging narasi inline == jalur WAV lama).
+
+### Validasi & pre-flight (gagal cepat, sebelum render panjang)
+
+- `validate_render_config` + `validate_render_values`: nilai config di
+  luar rentang ditolak SEBELUM render, pesan menyebut `config.json` +
+  jalur key + nilai yang salah (mis. `config.json (config.json):
+  encode.segment_crf harus 0..51, dapat 99`).
+- Pre-flight tool: `ffmpeg`/`ffprobe`/`libvpx-vp9` harus ada; pre-flight
+  manifest narasi per bahasa dicek (file hilang / rusak / kosong ->
+  gagal di awal, bukan setelah 2 jam).
+- Timeline/aset: semua masalah dikumpulkan lalu DITOLAK satu kali.
+
+Rentang longgar (config lama Group 1-21 tetap jalan): supersample
+0,5-4,0, jobs 0-64 (0 = 1 worker), reuse_speed_factor 0,01-4,0.
+
+### Checkpoint & resume (invalidasi tepat)
+
+- Sidik jari aset = size + mtime (detik) + **isi 8KB awal/akhir**.
+  Aset yang diekspor ulang dengan ukuran sama dalam detik yang sama
+  sekarang membatalkan checkpoint (dulu dianggap masih valid).
+- Berlaku untuk: aset video (segmen), aset turunan (sprite/terrain/
+  cache), narasi/SFX/musik (checkpoint audio + cache FLAC uniform),
+  dan output final (`.final.json` — encode final CRF33 tidak diulang
+  kalau segmen+audio+subtitle+parameter encode sama).
+- Checkpoint lama (tanpa sidik jari isi) tetap dipakai -> resume tidak
+  render ulang yang valid.
+
+### Kecepatan
+
+- Normalisasi FLAC narasi batch: satu proses ffmpeg untuk banyak turn
+  (opsi encoder ditulis PER-OUTPUT, wajib: opsi global hanya berlaku
+  ke output pertama -> blocksize bocor -> concat demuxer buang frame).
+- Staging narasi inline (trim/pad di graph mix) — hemat satu pass WAV
+  penuh; dibuktikan byte-identik dengan jalur WAV lama.
+- Cache `probe_dur` per (path, size, mtime) — aset statis tidak di-probe
+  ulang; cache validasi aset per (path, size, mtime).
+- Jumlah thread filter graph tidak lagi di-hardcode 4 (default: pilihan
+  ffmpeg = jumlah core). Override: `LOTM_FILTER_THREADS=N`. Jumlah thread
+  tidak mengubah hasil render (pembagian kerja per frame, bukan per
+  filter).
+
+### Env (opsional, semua default mempertahankan hasil)
+
+| Env | Arti |
+| --- | --- |
+| `LOTM_PROFILE=1` | cetak ringkasan durasi per fase di akhir render |
+| `LOTM_FILTER_THREADS=N` | jumlah thread filter graph (default: ffmpeg) |
+| `LOTM_NARR_STAGING=inline\|wav` | jalur staging narasi (`wav` = referensi lama) |
+| `LOTM_FC_OPT=...` | override `-filter_complex` vs `-filter_complex_script` |
+
+### Test
+
+`./test.sh` = 38 test regresi existing + 43 test enhance
+(`scripts/test_enhance.py`, sekarang ikut `./test.sh`) + test story2 /
+context / speaker subtitle. Semua harus lolos sebelum render.
+
 ## Blocker exact
 
 - (tidak ada)

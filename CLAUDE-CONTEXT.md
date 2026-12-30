@@ -19,6 +19,38 @@ Code-only package: scripts/ + config.json + timeline.json contoh nyata (Group 14
 - Dependensi Python minimal: Pillow, NumPy, SciPy + ffmpeg/ffprobe eksternal. Render di Mac dan device lain, ffmpeg lama dan 9.1.
 - Progress granular satu desimal + ETA.
 
+## Status enhance (2026-12-30, lanjutan)
+
+Sudah dikerjakan (semua dengan test di scripts/test_enhance.py, ikut
+./test.sh):
+
+1. Kecepatan: normalisasi FLAC narasi batch (opsi encoder PER-OUTPUT),
+   staging narasi inline (trim/pad di graph mix, terbukti byte-identik
+   dgn jalur WAV), cache probe_dur + cache validasi aset, thread filter
+   graph tidak di-hardcode 4, profiler fase (LOTM_PROFILE=1).
+2. Stabilitas audio: guard durasi mix (gagal loud kalau mix lebih
+   pendek dari timeline), meta audio rusak -> render ulang, music cue
+   ikut rebase di scene-jump/context, FLAC uniform batch atomik.
+3. Checkpoint/resume: sidik jari ISI aset (8KB awal/akhir) selain
+   size+mtime, berlaku untuk segmen/aset turunan/narasi+cache FLAC/
+   output final (.final.json); checkpoint lama tanpa sidik jari isi
+   tetap dipakai (backward compatible).
+4. Validasi: validate_render_values (config) + pre-flight ffmpeg/
+   ffprobe/libvpx-vp9 + pre-flight manifest narasi per bahasa;
+   semua masalah dikumpulkan lalu ditolak satu kali.
+5. Test: 38 regresi existing + 43 enhance + story2/context/speaker.
+   ./test.sh = source of truth.
+6. Backward compatible: rentang config sengaja longgar (supersample
+   0,5-4,0, jobs 0-64 dengan 0=1 worker, reuse_speed_factor 0,01-4,0);
+   jobs negatif / non-bilangan bulat yang ditolak.
+
+Belum dikerjakan / kandidat lanjutan:
+- Profiling nyata (angka durasi fase) butuh aset nyata; repo ini
+  code-only jadi belum ada angka.
+- Paralel antar-bagian render (audio & segmen jalan bareng).
+- Cache aset turunan masih berbasis stamp, belum ada content-address
+  yang lintas mesin.
+
 ## Yang diminta di-enhance
 1. Kecepatan render (profiling dulu, cache, paralel aman).
 2. Stabilitas audio full render + scene-jump (subtitle sinkron di scene mana pun).

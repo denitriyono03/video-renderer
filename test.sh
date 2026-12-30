@@ -5,6 +5,7 @@
 set -eu
 cd "$(dirname "$0")"
 python3 -m unittest scripts.test_regression -v
+python3 -m unittest scripts.test_enhance -v
 python3 scripts/test_story2.py
 python3 scripts/test_render_context.py
 python3 scripts/test_speaker_subtitle.py
