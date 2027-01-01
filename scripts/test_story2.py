@@ -1,10 +1,15 @@
 """Schema story-2 generik (pengganti assert Group 3 yang stale)."""
-import copy, json, sys
+import copy, json, os, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from timeline_schema import validate_timeline, RENDERER_VERSION
 root = Path(__file__).resolve().parent.parent
-tl = json.loads((root / 'timeline.json').read_text())
+_tlp = Path(os.environ.get('LOTM_TIMELINE') or root / 'timeline.json')
+if not _tlp.is_file():
+    print('SKIP test_story2: timeline project tidak ada (code-only); '
+          'pakai ./test.sh --project <folder group>')
+    sys.exit(0)
+tl = json.loads(_tlp.read_text())
 validate_timeline(tl)
 assert tl['renderer_version'] == RENDERER_VERSION
 scenes = sum(len(p['scenes']) for p in tl['parts'].values())

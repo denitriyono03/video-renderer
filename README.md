@@ -1,3 +1,164 @@
+# story-video-render — renderer video cerita dinamis
+
+Code renderer terpisah dari project group (Arthur, 2026-12-31).
+Download zip terbaru dari folder distribusi `story-video-render/`
+(`story_video_render_v0_01.zip`, update berikutnya v0_02, v0_03,
+dst; setiap update code naik minor version 1, zip lama tidak
+ditimpa), ekstrak, lalu render folder group mana pun:
+
+```sh
+unzip story_video_render_v0_01.zip
+cd story-video-render
+./check.sh --project ../group-02
+./render.sh --project ../group-02 scene part1 1 --language id --render-mode all --width 854 --ss 1.0 --jobs 1
+./render.sh --project ../group-02 part1 --language id --render-mode all   # FHD
+./render.sh --project ../group-02 part2 --language id --render-mode all   # sesudah part1
+```
+
+Folder group hanya berisi asset group itu + `timeline.json`
+(+ `config.json` hanya bila mau override rendering khusus group;
+tanpa itu config generik folder code yang dipakai). Tidak ada copy
+code per group: perubahan code cukup download zip terbaru.
+
+## Bahasa dinamis
+
+Daftar bahasa datang dari `timeline.json` `audio.languages`:
+minimal 1 bahasa, boleh 1 saja, boleh lebih dari 2, kode BCP-47
+apa pun (`id`, `en`, `en-gb`, `fr`, `ja`, ...). Semua file bahasa
+digroup per folder:
+
+```
+assets/languages/id/manifest.json   + audio narator + subtitle sumber
+assets/languages/en/manifest.json   + ...
+assets/languages/en-gb/manifest.json + ...
+```
+
+`narration_manifest` per bahasa boleh dikosongkan, defaultnya
+`assets/languages/<kode>/manifest.json`. Layout lama
+`assets/narration-id`, `assets/narration`, `assets/narration-<kode>`
+tetap dibaca. Migrasi layout lama (dry-run dulu, selalu):
+
+```sh
+python3 scripts/migrate_project_layout.py --project ../group-02
+python3 scripts/migrate_project_layout.py --project ../group-02 --apply --remove-code
+```
+
+## Mode render
+
+Mode: narrator | subtitle | video | merge | all | merge-all.
+`--language <kode>` memilih bahasa gabungan; bahasa yang tersedia
+persis daftar timeline. Mode `all` (YouTube multi-track)
+menghasilkan untuk tiap bahasa timeline: satu video tanpa suara
+sama sekali, full mix narator+BGM+SFX terpisah per bahasa,
+subtitle ASS+SRT terpisah per bahasa, plus satu video gabungan
+dengan full mix bahasa terpilih. Semua durasi wajib match;
+manifest beda durasi menghentikan render dengan laporan mismatch.
+
+## Sisip donasi Saweria (thanks sesudah closing)
+
+Taruh screenshot donasi di folder project `assets/donation/`
+(png/jpg/webp, boleh lebih dari satu, maks 6 tampil grid).
+Tanpa gambar di folder itu render berjalan normal apa adanya,
+tidak ada potongan thanks dibuat.
+
+Ada gambar: sesudah render part penuh (production) renderer
+membuat potongan thanks TERPISAH di `output/thanks-donation-*.mp4`
+— kartu "Thanks for supporting us" + screenshot + musik timeline
+lanjut (Rites) — dengan parameter encode persis video utama final
+(1920x1080, 30fps, H.264 CRF final config, yuv420p, GOP 250,
+keyframe frame 0, timescale 30000, AAC bitrate config 48kHz
+stereo). Gabung sendiri tanpa render ulang:
+
+```sh
+printf "file 'video-utama.mp4'\nfile 'thanks-donation-part1-id-1920x1080.mp4'\n" > gabung.txt
+ffmpeg -f concat -safe 0 -i gabung.txt -c copy -movflags +faststart hasil.mp4
+```
+
+Render potongan thanks saja (video utama sudah jadi, donasi baru
+masuk belakangan):
+
+```sh
+./render.sh donation --project ../group-02
+./render.sh donation --project ../group-02 --donation-image assets/donation/saweria-1.png
+```
+
+Pengaturan di `config.json` section `donation`: `enabled`
+(true/false), `append` (true = gabung otomatis stream-copy jadi
+file baru `*-with-donation.mp4`, video utama tidak disentuh;
+default false), `dir`, `image` (path eksplisit, menang atas
+folder), `duration_seconds` (default 8), `title`, `subtitle`,
+`music_file`/`music_volume` (default musik+gain timeline),
+`fade_seconds`. Mode `all`/`video` hanya membuat potongan
+terpisah (durasi track YouTube tidak berubah); gabung manual
+dengan perintah di atas. `--no-donation` mematikan walau
+screenshot ada; `--donation-append` memaksa append per render.
+
+Narasi terima kasih opsional: isi `donation.narration_file`
+(file audio TTS di project) + `donation.narration_text`;
+durasi potongan memanjang mengikuti narasi dan subtitle
+SRT+ASS terpisah potongan thanks ditulis sejajar file mp4-nya.
+Tanpa narasi: kartu + musik saja.
+
+## BGM dinamis per mood scene
+
+Musik mengikuti mood adegan (perang/horor/lucu/sedih/tegang/
+tenang/misteri/epik/...), tidak satu track sepanjang video.
+Mood ditulis di timeline per Scene, atau Context/Part sebagai
+warisan (Scene menang):
+
+```json
+{"label": "Perang di pelabuhan", "mood": "perang"}
+{"label": "Kamar gelap", "bgm": {"mood": "horor", "volume": 0.3}}
+{"label": "Hening", "bgm": "off"}
+{"label": "Khusus", "bgm": {"file": "assets/bgm/khusus.flac"}}
+```
+
+Mapping mood -> track, volume, crossfade, on/off di `config.json`
+section `bgm` (tanpa edit code):
+
+```json
+"bgm": {
+  "enabled": false,
+  "crossfade_seconds": 2.5,
+  "volume": null,
+  "default_mood": null,
+  "default_track": null,
+  "tracks": {
+    "perang": {"file": "assets/bgm/perang.flac", "volume": 0.4,
+               "credit": "komposisi orisinal, bebas komersial"},
+    "horor": "assets/bgm/horor.flac"
+  }
+}
+```
+
+- `enabled=false` (default) = musik tunggal timeline (Rites)
+  persis seperti lama. Nyalakan (`true` atau `--bgm-dynamic`)
+  hanya sesudah asset BGM direview dan disalin ke
+  `assets/bgm/` project; `--no-bgm-dynamic` memaksa mati.
+- Scene tanpa mood: `default_mood` bila diisi, selain itu
+  `default_track`, selain itu musik timeline (Rites).
+- Volume menang berurutan: scene `bgm.volume` > track `volume`
+  > `bgm.volume` config > gain musik timeline/config SFX.
+- Pergantian mood crossfade terpusat di batas scene
+  (`crossfade_seconds`); scene berurutan mood sama digabung
+  kontinu tanpa restart; track di-loop seamless bila scene
+  lebih panjang. `bgm: "off"` = celah tanpa musik.
+- Mood yang tidak ada di `bgm.tracks` menghentikan render
+  dengan laporan (salah ketik ketahuan sebelum render panjang).
+  `check.sh` memeriksa file track ada bila BGM dinyalakan.
+- `music_cues` timeline tetap berbunyi di atas BGM dinamis.
+
+## Paket versi baru
+
+```sh
+python3 scripts/package_release.py          # paket versi VERSION
+python3 scripts/package_release.py --bump   # minor +1, paket baru
+```
+
+Zip berisi code saja, tanpa asset/timeline group.
+
+---
+
 # LOTM Volume 5 Group 14 — Jawaban Groselle & Serangan Feysac
 
 Chapter 1074-1082. Project hasil pipeline migrasi
@@ -19,6 +180,53 @@ cd project-v5g14
 ```
 
 Mode: narrator | subtitle | video | merge | all | merge-all.
+Bahasa: `--language id|en|en-gb` (EN Amerika `en` tetap, British
+`en-gb` bahasa ketiga terpisah dengan manifest sendiri di
+`timeline.json` `audio.languages.en-gb.narration_manifest`, mis.
+`assets/narration-en-gb/manifest.json`; project lama id+en tetap
+jalan tanpa perubahan timeline).
+
+### Mode `all` (YouTube multi-track, Arthur 2026-12-31)
+
+`--render-mode all` menghasilkan, untuk tiap bahasa yang
+dideklarasikan timeline (lama: id+en; baru: id+en+en-gb):
+
+- satu video **tanpa suara sama sekali** (`*-video-silent-*.mp4`)
+- full mix **narator+BGM+SFX terpisah per bahasa**
+  (`*-audio-full-id.m4a`, `*-audio-full-en.m4a`,
+  `*-audio-full-en-gb.m4a`) AAC 192 kbps stereo
+- subtitle ASS+SRT terpisah per bahasa (`*-subtitle-<bahasa>.*`)
+- satu video gabungan dengan full mix bahasa terpilih
+  (`--language id|en|en-gb` -> `*-merged-<bahasa>-*.mp4`)
+
+Semua durasi wajib match timeline/video: slot turn
+(`duration+pause_after`) tiap manifest dicek terhadap bahasa
+terpilih sebelum render segmen (per turn toleransi 0,20 dtk, drift
+kumulatif 0,35 dtk) dan durasi output diverifikasi sesudah render.
+Manifest yang beda durasi menghentikan render dengan laporan
+mismatch, bukan drift diam-diam. Mode `merge` lama tidak berubah:
+satu bahasa terpilih, video+audio full mix bahasa itu.
+
+Audio saja (video sudah ada, tanpa render segment video sama sekali):
+
+```sh
+./render.sh --project ../group-02 part1 --language en-gb --render-mode audio --jobs 1
+```
+
+Menghasilkan full mix `*-audio-full-en-gb.<format>`, stem narator
+`*-narrator-en-gb.<format>`, dan subtitle ASS/SRT bahasa terpilih.
+Mode `narrator` dan full mix mode `all` memakai format yang sama.
+
+Format output audio final diatur di `config.json` folder code:
+
+```json
+"audio": { "output_format": "m4a" }
+```
+
+Pilihan `m4a` (AAC 192 kbps stereo, default, untuk YouTube) atau
+`wav` (PCM 16-bit stereo). Override per render dengan
+`--audio-format wav` / `--audio-format m4a`; CLI menang atas config.
+WAV intermediate internal tetap dipakai selama mixing.
 Default config: bahasa `id`, mode `merge`, 1920x1080. Resolusi rendah
 dulu: tambah `--width 854 --ss 1.0 --jobs 1`. Subtitle ASS/SRT file
 terpisah, tidak dibakar (merge-all memux track pilihan + file terpisah).
@@ -30,7 +238,7 @@ label tidak dibacakan TTS (teks TTS tanpa label).
 
 - ID: `assets/narration-id/manifest.json` (1283 turn, voice avocado_v2:vg_id_m31, speed 90, audio 6563.3 dtk) dari `narration/group14`
 - EN: `assets/narration/manifest.json` (1283 turn, voice avocado_v2:crypt_keeper, speed 95, audio 6619.9 dtk) dari `narration/group14` (status provided)
-- `timeline.json` audio.languages id/en, default id.
+- `timeline.json` audio.languages id/en (+ en-gb bila manifest British sudah ada), default id.
 - Timing EN vs ID: median beda 0.014 dtk/turn, maks 0.903 dtk, 249 turn beda >0,03 dtk (atempo EN di-clamp 0,80-1,25 demi prosody). Render `merge` per bahasa sinkron karena timing diambil dari manifest bahasa itu; durasi part ID/EN beda tipis. Mode `all` (satu timing video untuk dua stem) tidak dijamin sinkron — pakai merge ID dan merge EN terpisah.
 
 ## Asset baru / berubah
@@ -98,6 +306,67 @@ label tidak dibacakan TTS (teks TTS tanpa label).
 - [effect-ambiguous] effect ambiguous -> keputusan final per identitas: keep 21 ref sebagai monster/character, hapus 27 ref. Alternatif: balik ke keputusan final per identitas (default pipeline). Alasan: asset-decisions.json effect_ambiguous_decisions
 - [latar-ambigu-non-keputusan] latar ambigu di luar keputusan final -> varian interior/exterior per environment.indoor. Alternatif: satu nama ikut mapping room untuk semua scene. Alasan: belum ada keputusan final untuk latar ini; per-env menjaga overlay room sah per scene
 - [sprite-identity-validation] validasi duplikasi sprite dari nama file saja -> sprite_identity(entry): field identity timeline menang atas token nama file. Alternatif: allow_duplicate_sprites per scene (mis. G3 part1 scene20 captain+reader) tanpa memperbaiki renderer. Alasan: captain/reader dua orang beda dengan identity eksplisit; staging sudah memakai entry, validasi/_sprite_close disamakan (fix QC G3 2026-12-28)
+
+## Enhance renderer (Group 14, 2026-12-28)
+
+Peningkatan non-visual: kecepatan, stabilitas audio, checkpoint/resume,
+validasi cepat. Hasil visual/audio tidak berubah (test byte-identik
+membuktikan jalur staging narasi inline == jalur WAV lama).
+
+### Validasi & pre-flight (gagal cepat, sebelum render panjang)
+
+- `validate_render_config` + `validate_render_values`: nilai config di
+  luar rentang ditolak SEBELUM render, pesan menyebut `config.json` +
+  jalur key + nilai yang salah (mis. `config.json (config.json):
+  encode.segment_crf harus 0..51, dapat 99`).
+- Pre-flight tool: `ffmpeg`/`ffprobe`/`libvpx-vp9` harus ada; pre-flight
+  manifest narasi per bahasa dicek (file hilang / rusak / kosong ->
+  gagal di awal, bukan setelah 2 jam).
+- Timeline/aset: semua masalah dikumpulkan lalu DITOLAK satu kali.
+
+Rentang longgar (config lama Group 1-21 tetap jalan): supersample
+0,5-4,0, jobs 0-64 (0 = 1 worker), reuse_speed_factor 0,01-4,0.
+
+### Checkpoint & resume (invalidasi tepat)
+
+- Sidik jari aset = size + mtime (detik) + **isi 8KB awal/akhir**.
+  Aset yang diekspor ulang dengan ukuran sama dalam detik yang sama
+  sekarang membatalkan checkpoint (dulu dianggap masih valid).
+- Berlaku untuk: aset video (segmen), aset turunan (sprite/terrain/
+  cache), narasi/SFX/musik (checkpoint audio + cache FLAC uniform),
+  dan output final (`.final.json` — encode final CRF33 tidak diulang
+  kalau segmen+audio+subtitle+parameter encode sama).
+- Checkpoint lama (tanpa sidik jari isi) tetap dipakai -> resume tidak
+  render ulang yang valid.
+
+### Kecepatan
+
+- Normalisasi FLAC narasi batch: satu proses ffmpeg untuk banyak turn
+  (opsi encoder ditulis PER-OUTPUT, wajib: opsi global hanya berlaku
+  ke output pertama -> blocksize bocor -> concat demuxer buang frame).
+- Staging narasi inline (trim/pad di graph mix) — hemat satu pass WAV
+  penuh; dibuktikan byte-identik dengan jalur WAV lama.
+- Cache `probe_dur` per (path, size, mtime) — aset statis tidak di-probe
+  ulang; cache validasi aset per (path, size, mtime).
+- Jumlah thread filter graph tidak lagi di-hardcode 4 (default: pilihan
+  ffmpeg = jumlah core). Override: `LOTM_FILTER_THREADS=N`. Jumlah thread
+  tidak mengubah hasil render (pembagian kerja per frame, bukan per
+  filter).
+
+### Env (opsional, semua default mempertahankan hasil)
+
+| Env | Arti |
+| --- | --- |
+| `LOTM_PROFILE=1` | cetak ringkasan durasi per fase di akhir render |
+| `LOTM_FILTER_THREADS=N` | jumlah thread filter graph (default: ffmpeg) |
+| `LOTM_NARR_STAGING=inline\|wav` | jalur staging narasi (`wav` = referensi lama) |
+| `LOTM_FC_OPT=...` | override `-filter_complex` vs `-filter_complex_script` |
+
+### Test
+
+`./test.sh` = 38 test regresi existing + 43 test enhance
+(`scripts/test_enhance.py`, sekarang ikut `./test.sh`) + test story2 /
+context / speaker subtitle. Semua harus lolos sebelum render.
 
 ## Blocker exact
 

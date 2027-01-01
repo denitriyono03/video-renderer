@@ -1,10 +1,19 @@
 #!/bin/sh
 # Cek project sebelum render: schema timeline story-2, config
 # rendering generik, asset manifest+hash, QC lint, validator aset.
-#   ./check.sh                 # cek lengkap
+#   ./check.sh --project ../group-02   # cek folder group terpisah
 #   ./check.sh --audio-deep    # + clipping/silence semua narasi
 set -eu
-cd "$(dirname "$0")"
+CODE_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+cd "$CODE_DIR"
+PROJECT="$CODE_DIR"
+_prev=""
+for _a in "$@"; do
+  if [ "$_prev" = "--project" ]; then PROJECT="$_a"; fi
+  _prev="$_a"
+done
+case "$PROJECT" in /*) ;; *) PROJECT="$PWD/$PROJECT" ;; esac
+export PROJECT CODE_DIR
 fail=0
 ok()   { echo "OK   $1"; }
 bad()  { echo "GAGAL $1" >&2; fail=1; }
@@ -27,15 +36,19 @@ else
 fi
 
 python3 - <<'PY' || fail=1
-import json, sys
+import json, os, sys
 from pathlib import Path
-root = Path.cwd()
-sys.path.insert(0, str(root / "scripts"))
+root = Path(os.environ["PROJECT"])
+code = Path(os.environ["CODE_DIR"])
+sys.path.insert(0, str(code / "scripts"))
 tl = json.loads((root / "timeline.json").read_text())
 from timeline_schema import RENDERER_VERSION, validate_timeline
 validate_timeline(tl)
-from render_v5 import normalize_contexts, validate_render_config
-cfg = json.loads((root / "config.json").read_text())
+from render_v5 import (load_render_config, normalize_contexts,
+                       timeline_languages, validate_render_config)
+cfg = load_render_config(None, root)
+langs = [c for c, _ in timeline_languages(tl)]
+print(f"OK   bahasa timeline ({len(langs)}): {', '.join(langs)}")
 validate_render_config(cfg)
 contexts = normalize_contexts(tl)
 scenes = sum(len(p["scenes"]) for p in tl["parts"].values())
@@ -55,23 +68,33 @@ print(f"OK   config.json rendering generik {res.get('width',1920)}x"
       f"language={cfg.get('language','en')} render_mode={cfg.get('render_mode','merge')}")
 PY
 
+if python3 scripts/check_project.py --project "$PROJECT"; then
+  ok "check dinamis timeline+asset+bahasa lolos"
+else
+  bad "check dinamis project gagal (asset hilang per kategori di atas)"
+fi
+
 if python3 -m unittest scripts.test_regression >/dev/null 2>&1; then
   ok "unit/regression test renderer lolos (./test.sh untuk detail)"
 else
   bad "unit/regression test gagal — jalankan ./test.sh"
 fi
 
-if python3 scripts/qc.py check "$@"; then
+QC_ARGS=""
+[ -f "$PROJECT/asset-manifest.json" ] || QC_ARGS="--no-manifest"
+# shellcheck disable=SC2086
+if python3 scripts/qc.py check --project "$PROJECT" $QC_ARGS "$@"; then
   ok "QC schema+manifest+lint lolos"
 else
   bad "QC gagal (lihat GAGAL di atas; manifest: ./render.sh manifest)"
 fi
 
 if python3 - <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
-root = Path.cwd()
-sys.path.insert(0, str(root / "scripts"))
+root = Path(os.environ["PROJECT"])
+code = Path(os.environ["CODE_DIR"])
+sys.path.insert(0, str(code / "scripts"))
 from timeline_schema import asset_refs
 from validate_assets import validate_paths
 tl = json.loads((root / "timeline.json").read_text())

@@ -18,9 +18,18 @@
 #   ./render.sh context part1 1,2,3      # daftar Context Part 1
 #   ./render.sh context part2 2          # satu Context Part 2 (dari timeline.json)
 #   ./render.sh scene part1 3            # satu Scene saja
-# Bahasa (id|en) + mode render diteruskan ke renderer:
-#   --language id --render-mode narrator|subtitle|video|merge|all|merge-all
+# Code terpisah dari project group (Arthur 2026-12-31):
+#   ./render.sh --project ../group-02 part1 --language id --render-mode all
+# Folder group hanya asset + timeline.json (+ config override bila
+# perlu); code cukup download zip story_video_render terbaru.
+# Tanpa --project = folder code ini sendiri (project lama menyatu).
+# Bahasa dinamis dari timeline (minimal 1, boleh >2):
+#   --language <kode> --render-mode narrator|subtitle|video|merge|all|merge-all
+# Mode all: video bisu + full mix/subtitle per bahasa timeline
+# + video gabungan bahasa terpilih (YouTube multi-track).
 # Contoh: ./render.sh scene part1 1 --language id --render-mode merge --width 854 --ss 1.0 --jobs 1
+# Portrait Shorts 9:16: ./render.sh --project ../group-02 scene part1 1 --aspect portrait --width 540 --ss 1.0 --jobs 1
+#   (timeline-portrait.json dipakai bila ada; produksi tanpa --width = 1080x1920)
 #   ./render.sh scene part1 3-5          # rentang Scene
 #   ./render.sh list-scenes part1        # daftar Scene + Context-nya
 #   ./render.sh list-contexts            # daftar Context semua Part
@@ -44,7 +53,17 @@
 # Argumen tambahan diteruskan ke renderer dan MENANG atas config,
 # mis. ./render.sh part1 --jobs 1 bila Mac terasa berat.
 set -eu
-cd "$(dirname "$0")"
+CODE_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+cd "$CODE_DIR"
+PROJECT="$CODE_DIR"
+# --project boleh di depan atau di belakang argumen part.
+_prev=""
+for _a in "$@"; do
+  if [ "$_prev" = "--project" ]; then PROJECT="$_a"; fi
+  _prev="$_a"
+done
+case "$PROJECT" in /*) ;; *) PROJECT="$PWD/$PROJECT" ;; esac
+if [ "${1:-}" = "--project" ]; then shift 2; fi
 PART="${1:-}"
 EXTRA=""
 case "$PART" in
@@ -67,46 +86,48 @@ case "$PART" in
     shift 2
     EXTRA="--context $PART:$CTX"
     ;;
+  donation)
+    # ./render.sh donation --project ../group-02 [--donation-image assets/donation/x.png]
+    # Potongan thanks terpisah saja, tanpa render video utama.
+    shift
+    exec python3 scripts/render_v5.py production part1 --project "$PROJECT" --donation-only "$@"
+    ;;
   list-scenes)
     shift; PART="${1:-part1}"
-    exec python3 scripts/render_v5.py production "$PART" --list-scenes
+    exec python3 scripts/render_v5.py production "$PART" --project "$PROJECT" --list-scenes
     ;;
   qc)
     shift
-    exec python3 scripts/qc.py check "$@"
+    exec python3 scripts/qc.py check --project "$PROJECT" "$@"
     ;;
   contact)
     shift
-    exec python3 scripts/qc.py contact "$@"
+    exec python3 scripts/qc.py contact --project "$PROJECT" "$@"
     ;;
   manifest)
     shift
-    exec python3 scripts/qc.py manifest "$@"
+    exec python3 scripts/qc.py manifest --project "$PROJECT" "$@"
     ;;
   list-contexts)
     shift; PART="${1:-part1}"
     case "$PART" in part[1-9]|part[1-9][0-9]) ;; *) echo "pakai: ./render.sh list-contexts [partN]" >&2; exit 2 ;; esac
     if [ $# -gt 0 ]; then
-      exec python3 scripts/render_v5.py production "$PART" --list-contexts
+      exec python3 scripts/render_v5.py production "$PART" --project "$PROJECT" --list-contexts
     else
-      exec python3 scripts/render_v5.py production part1 --list-contexts --list-all-contexts
+      exec python3 scripts/render_v5.py production part1 --project "$PROJECT" --list-contexts --list-all-contexts
     fi
     ;;
-  *) echo "pakai: ./render.sh part1 | part2 | context part1 1 | context part1 1-3 | context part2 1,2,3 | scene part1 3 | list-scenes part1 | list-contexts [partN]" >&2; exit 2 ;;
+  *) echo "pakai: ./render.sh part1 | part2 | donation | context part1 1 | context part1 1-3 | context part2 1,2,3 | scene part1 3 | list-scenes part1 | list-contexts [partN]" >&2; exit 2 ;;
 esac
 command -v python3 >/dev/null || { echo "python3 tidak ada" >&2; exit 1; }
 command -v ffmpeg  >/dev/null || { echo "ffmpeg tidak ada" >&2; exit 1; }
-[ -f timeline.json ] || { echo "timeline.json tidak ada di folder ini" >&2; exit 1; }
-[ -f config.json ] || echo "PERINGATAN: config.json tidak ada — renderer pakai default code (1920x1080, jobs 2)" >&2
-if [ ! -f assets/narration/manifest.json ] || [ ! -f assets/narration-id/manifest.json ]; then
-  echo "PERINGATAN: manifest narasi EN/ID belum lengkap —" >&2
-  echo "render production butuh manifest narasi (timing + file per turn)." >&2
-  echo "Untuk uji scene pendek saja: tambah --dummy-manifest --seconds 15" >&2
-fi
-CFG_INFO=$(python3 -c '
-import json
+[ -f "$PROJECT/timeline.json" ] || { echo "timeline.json tidak ada di project: $PROJECT" >&2; exit 1; }
+CFG_FILE="$PROJECT/config.json"
+[ -f "$CFG_FILE" ] || CFG_FILE="$CODE_DIR/config.json"
+CFG_INFO=$(CFG_FILE="$CFG_FILE" python3 -c '
+import json, os
 try:
-    c = json.load(open("config.json"))
+    c = json.load(open(os.environ["CFG_FILE"]))
     r = c.get("resolution", {})
     e = c.get("encode", {})
     print("%sx%s fps=%s ss=%s jobs=%s segCRF=%s/%s finalCRF=%s/%s" % (
@@ -124,4 +145,4 @@ echo "FHD final: config resolution 1920x1080, ./render.sh part1 lalu terpisah pa
 echo "Jangan jalankan part lain bersamaan. Terputus? Jalankan perintah sama lagi, checkpoint resume (segmen selesai di-skip)."
 # EXTRA = --scenes/--context hasil parsing di atas (tanpa spasi di nilai)
 # shellcheck disable=SC2086
-exec python3 scripts/render_v5.py production "$PART" $EXTRA "$@"
+exec python3 scripts/render_v5.py production "$PART" --project "$PROJECT" $EXTRA "$@"

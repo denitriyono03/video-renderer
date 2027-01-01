@@ -333,26 +333,51 @@ def validate_illustration(path):
     return fails
 
 
-def validate_paths(paths):
+def _validate_one(p):
+    """Alasan gagal validasi untuk satu aset (kosong = lolos)."""
+    if _is_celestial(p):
+        return validate_benda_langit(p)
+    if "sky" in p.parts or p.name.startswith("langit"):
+        return validate_langit(p)
+    if "illustrations" in p.parts:
+        return validate_illustration(p)
+    if "sprite_monster" in p.parts:
+        return validate_sprite_monster(p)
+    if "backgrounds" in p.parts or background_name_parts(p.name):
+        return validate_background(p)
+    if "terrain" in p.parts or "terrain" in p.name or \
+            terrain_name_parts(p.name):
+        return validate_terrain(p)
+    return validate_sprite(p)
+
+
+# Validasi aset BACA png besar (background 5760x1080 = puluhan MB
+# yang di-decode penuh). Cache per (path, size, mtime_ns) supaya
+# render lanjutan (resume) tidak mengulang decode yang sama.
+_VALIDATE_CACHE = {}
+
+
+def validate_paths(paths, use_cache=True):
     """Return list (path, [alasan]) yang gagal."""
     bad = []
     for p in paths:
         p = Path(p)
-        if _is_celestial(p):
-            fails = validate_benda_langit(p)
-        elif "sky" in p.parts or p.name.startswith("langit"):
-            fails = validate_langit(p)
-        elif "illustrations" in p.parts:
-            fails = validate_illustration(p)
-        elif "sprite_monster" in p.parts:
-            fails = validate_sprite_monster(p)
-        elif "backgrounds" in p.parts or background_name_parts(p.name):
-            fails = validate_background(p)
-        elif "terrain" in p.parts or "terrain" in p.name or \
-                terrain_name_parts(p.name):
-            fails = validate_terrain(p)
+        key = None
+        if use_cache:
+            try:
+                st = p.stat()
+                key = (str(p), st.st_size, st.st_mtime_ns)
+            except OSError:
+                key = None
+        if key is not None and key in _VALIDATE_CACHE:
+            fails = _VALIDATE_CACHE[key]
         else:
-            fails = validate_sprite(p)
+            try:
+                fails = _validate_one(p)
+            except Exception as e:
+                fails = [f"tidak bisa dibaca: {e}"]
+            if key is not None:
+                _VALIDATE_CACHE[key] = fails
         if fails:
             bad.append((p, fails))
     return bad
@@ -360,22 +385,27 @@ def validate_paths(paths):
 
 def main():
     args = sys.argv[1:]
+    root = ROOT
+    if "--project" in args:
+        i = args.index("--project")
+        root = Path(args[i + 1]).expanduser().resolve()
+        args = args[:i] + args[i + 2:]
     # default: sprite + terrain double high-res (terrain1_/terrain2_
     # atau nama lama _belakang/_depan) + langit/benda langit
     paths = [Path(a) for a in args] or \
-        sorted((ROOT / "assets/characters").glob("*.png")) + \
-        sorted((ROOT / "assets/terrain").glob("terrain[12]_*.png")) + \
-        sorted((ROOT / "assets/terrain").glob("*_belakang.png")) + \
-        sorted((ROOT / "assets/terrain").glob("*_depan.png")) + \
-        sorted((ROOT / "assets/terrain").glob("*_horizontal_*.png")) + \
-        sorted((ROOT / "assets/terrain").glob("*_vertical_*.png")) + \
-        sorted((ROOT / "assets/terrain_new").glob("*.png")) + \
-        sorted((ROOT / "assets/terrain_v2").glob("*.png")) + \
-        sorted((ROOT / "assets/backgrounds").glob(
+        sorted((root / "assets/characters").glob("*.png")) + \
+        sorted((root / "assets/terrain").glob("terrain[12]_*.png")) + \
+        sorted((root / "assets/terrain").glob("*_belakang.png")) + \
+        sorted((root / "assets/terrain").glob("*_depan.png")) + \
+        sorted((root / "assets/terrain").glob("*_horizontal_*.png")) + \
+        sorted((root / "assets/terrain").glob("*_vertical_*.png")) + \
+        sorted((root / "assets/terrain_new").glob("*.png")) + \
+        sorted((root / "assets/terrain_v2").glob("*.png")) + \
+        sorted((root / "assets/backgrounds").glob(
             "*_default_horizontal.png")) + \
-        sorted((ROOT / "assets/backgrounds").glob(
+        sorted((root / "assets/backgrounds").glob(
             "*_default_vertical.png")) + \
-        sorted((ROOT / "assets/sky").glob("*.png"))
+        sorted((root / "assets/sky").glob("*.png"))
     bad = validate_paths(paths)
     for p, fails in bad:
         for f in fails:

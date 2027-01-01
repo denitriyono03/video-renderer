@@ -32,24 +32,38 @@ AUDIO_KEYS = {
     "music_file", "music_gain", "sfx_config", "narration_manifest",
     "music_cues", "languages", "default_language",
 }
-LANGUAGES = {"id", "en"}
-LANGUAGE_KEYS = {"narration_manifest", "label"}
+# Bahasa dinamis: kode BCP-47 apa pun, minimal 1 di timeline.
+LANGUAGES = {"id", "en", "en-gb"}  # contoh lama, bukan batas
+LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
+LANGUAGE_KEYS = {"narration_manifest", "label", "dir"}
+
+
+def normalize_language(value):
+    v = str(value or "").strip().lower().replace("_", "-")
+    return {"engb": "en-gb"}.get(v, v)
+
+
+def is_valid_language(value):
+    return bool(LANGUAGE_RE.fullmatch(normalize_language(value)))
+
 SUBTITLE_KEYS = {"key_terms", "speaker_styles"}
-PART_KEYS = {"title", "chapters", "contexts", "scenes", "music_cues"}
-CONTEXT_KEYS = {"label", "scenes", "aliases", "music_cues", "note"}
+PART_KEYS = {"title", "chapters", "contexts", "scenes", "music_cues",
+             "mood", "bgm"}
+CONTEXT_KEYS = {"label", "scenes", "aliases", "music_cues", "note",
+                "mood", "bgm"}
 SCENE_KEYS = {
     "label", "turns", "background", "background_alt", "illustration",
     "illustration_alt", "terrain", "sprites", "direction", "environment",
     "sky", "celestial_bodies", "light_effects", "overlays", "camera",
     "slide_mode", "slide", "terrain_animation", "transition", "sfx",
     "music_cues", "vfx_cues", "sprite_close", "allow_duplicate_sprites",
-    "note",
+    "note", "portrait_layout", "mood", "bgm",
 }
 SPRITE_KEYS = {
     "file", "identity", "size", "scale", "height", "height_frac", "order",
     "enter_turn", "enter_at", "exit_turn", "exit_at", "enter_effect",
     "exit_effect", "position", "layer", "facing", "active", "highlight",
-    "close", "monster",
+    "close", "monster", "cluster",
 }
 POSITION_KEYS = {"x", "y", "anchor"}
 SKY_KEYS = {
@@ -229,6 +243,35 @@ def _validate_music_cues(cues, path):
         for k in ("ducking", "loop"):
             if cue.get(k) is not None:
                 _bool(cue[k], f"{p}.{k}")
+
+
+BGM_KEYS = {"mood", "file", "track", "volume", "enabled"}
+
+
+def _validate_bgm(obj, path):
+    """Mood/BGM dinamis per Scene/Context/Part (Arthur 2026-12-31).
+
+    mood: teks bebas (perang/horor/lucu/sedih/tegang/tenang/
+    misteri/epik/... atau 'off'). bgm: teks mood/'off' atau object
+    {mood, file/track override, volume, enabled}. Mapping
+    mood->track ada di config.json bgm.tracks, bukan timeline."""
+    if obj.get("mood") is not None:
+        _str(obj["mood"], f"{path}.mood", required=True)
+    raw = obj.get("bgm")
+    if raw is None:
+        return
+    if isinstance(raw, str):
+        _str(raw, f"{path}.bgm", required=True)
+        return
+    raw = _obj(raw, f"{path}.bgm")
+    _unknown(raw, BGM_KEYS, f"{path}.bgm")
+    for k in ("mood", "file", "track"):
+        if raw.get(k) is not None:
+            _str(raw[k], f"{path}.bgm.{k}", required=True)
+    if raw.get("volume") is not None:
+        _num(raw["volume"], f"{path}.bgm.volume", 0, 2)
+    if raw.get("enabled") is not None:
+        _bool(raw["enabled"], f"{path}.bgm.enabled")
 
 
 def _validate_sky(sky, path):
@@ -496,6 +539,20 @@ def _validate_scene(scene, path):
     sprites = [_validate_sprite(s, f"{path}.sprites[{i}]", turns)
                for i, s in enumerate(_arr(scene.get("sprites") or [],
                                            f"{path}.sprites"))]
+    if scene.get("portrait_layout") is not None:
+        _pl = _obj(scene["portrait_layout"], f"{path}.portrait_layout")
+        _unknown(_pl, {"mode", "groups"}, f"{path}.portrait_layout")
+        if _pl.get("mode") is not None:
+            _enum(_pl["mode"], {"auto", "split", "cluster"},
+                  f"{path}.portrait_layout.mode")
+        if _pl.get("groups") is not None:
+            for _gi, _g in enumerate(_arr(
+                    _pl["groups"], f"{path}.portrait_layout.groups")):
+                for _ref in _arr(_g, f"{path}.portrait_layout.groups[{_gi}]"):
+                    if not isinstance(_ref, (str, int)):
+                        _err(f"{path}.portrait_layout.groups[{_gi}]",
+                             "anggota kelompok harus identitas sprite "
+                             "atau indeks")
     if len(sprites) > 4 and not scene.get("allow_duplicate_sprites"):
         # Kapasitas layout final tetap dicek renderer; schema menolak
         # daftar yang jelas mustahil kecuali pergantian wujud berurutan.
@@ -573,6 +630,7 @@ def _validate_scene(scene, path):
                 if kf.get(k) is not None:
                     _num(kf[k], f"{p}.{k}", 0, 1)
     _validate_sfx(scene, path)
+    _validate_bgm(scene, path)
     if scene.get("music_cues") is not None:
         _validate_music_cues(scene["music_cues"], f"{path}.music_cues")
     for i, cue in enumerate(_arr(scene.get("vfx_cues") or [],
@@ -626,22 +684,44 @@ def validate_timeline(timeline, *, root=None, check_assets=False):
         _num(audio["music_gain"], "$.audio.music_gain", 0, 2)
     if audio.get("music_cues") is not None:
         _validate_music_cues(audio["music_cues"], "$.audio.music_cues")
-    if audio.get("default_language") is not None:
-        _enum(audio["default_language"], LANGUAGES,
-              "$.audio.default_language")
+    if audio.get("default_language") is not None and \
+            not is_valid_language(audio["default_language"]):
+        _err("$.audio.default_language",
+             "kode bahasa tidak valid (mis. id, en, en-gb, fr)")
     if audio.get("languages") is not None:
         langs = _obj(audio["languages"], "$.audio.languages")
-        if not langs or not set(langs) <= LANGUAGES:
+        if not langs:
             _err("$.audio.languages",
-                 "bahasa hanya boleh id dan/atau en")
+                 "minimal 1 bahasa wajib dideklarasikan")
+        seen = set()
         for code, spec in langs.items():
             lp = f"$.audio.languages.{code}"
+            if not is_valid_language(code):
+                _err(lp, "kode bahasa tidak valid "
+                         "(BCP-47, mis. id, en, en-gb, fr, ja)")
+            if normalize_language(code) in seen:
+                _err(lp, "bahasa duplikat sesudah normalisasi")
+            seen.add(normalize_language(code))
             spec = _obj(spec, lp)
             _unknown(spec, LANGUAGE_KEYS, lp)
-            _str(spec.get("narration_manifest"),
-                 f"{lp}.narration_manifest", required=True)
+            # narration_manifest boleh kosong: default layout baru
+            # assets/languages/<kode>/manifest.json (layout lama
+            # narration-id/narration tetap dibaca renderer).
+            if spec.get("narration_manifest") is not None:
+                _str(spec["narration_manifest"],
+                     f"{lp}.narration_manifest", required=True)
             if spec.get("label") is not None:
                 _str(spec["label"], f"{lp}.label")
+            if spec.get("dir") is not None:
+                _str(spec["dir"], f"{lp}.dir", required=True)
+        if audio.get("default_language") is not None and \
+                normalize_language(audio["default_language"]) not in seen:
+            _err("$.audio.default_language",
+                 "default_language harus salah satu audio.languages")
+    elif not audio.get("narration_manifest"):
+        _err("$.audio.languages",
+             "minimal 1 bahasa wajib: isi audio.languages atau "
+             "audio.narration_manifest + default_language")
     subtitle = _obj(tl.get("subtitle") or {}, "$.subtitle")
     _unknown(subtitle, SUBTITLE_KEYS, "$.subtitle")
     for i, term in enumerate(_arr(subtitle.get("key_terms") or [],
@@ -683,6 +763,7 @@ def validate_timeline(timeline, *, root=None, check_assets=False):
         _unknown(part, PART_KEYS, pp)
         scenes = _arr(part.get("scenes"), f"{pp}.scenes", min_len=1)
         contexts = _arr(part.get("contexts"), f"{pp}.contexts", min_len=1)
+        _validate_bgm(part, pp)
         if part.get("music_cues") is not None:
             _validate_music_cues(part["music_cues"], f"{pp}.music_cues")
         covered = []
@@ -699,6 +780,7 @@ def validate_timeline(timeline, *, root=None, check_assets=False):
             for ai, alias in enumerate(_arr(ctx.get("aliases") or [],
                                             f"{cp}.aliases")):
                 _str(alias, f"{cp}.aliases[{ai}]", required=True)
+            _validate_bgm(ctx, cp)
             if ctx.get("music_cues") is not None:
                 _validate_music_cues(ctx["music_cues"], f"{cp}.music_cues")
         if covered != list(range(1, len(scenes) + 1)):
@@ -830,9 +912,17 @@ def asset_refs(tl, root=None):
         pp = f"$.parts.{part_key}"
         for cue in part.get("music_cues") or []:
             add("music", cue.get("file"), f"{pp}.music_cues")
+        _bgm = part.get("bgm")
+        if isinstance(_bgm, dict):
+            add("music", _bgm.get("file") or _bgm.get("track"),
+                f"{pp}.bgm")
         for ctx in part.get("contexts") or []:
             for cue in ctx.get("music_cues") or []:
                 add("music", cue.get("file"), f"{pp}.contexts.music_cues")
+            _bgm = ctx.get("bgm")
+            if isinstance(_bgm, dict):
+                add("music", _bgm.get("file") or _bgm.get("track"),
+                    f"{pp}.contexts.bgm")
         for si, scene in enumerate(part.get("scenes") or [], 1):
             sp = f"{pp}.scenes[{si - 1}]"
             kind = "illustration" if scene.get("illustration") else "background"
@@ -864,6 +954,10 @@ def asset_refs(tl, root=None):
                     f"{sp}.sfx")
             for cue in scene.get("music_cues") or []:
                 add("music", cue.get("file"), f"{sp}.music_cues")
+            _bgm = scene.get("bgm")
+            if isinstance(_bgm, dict):
+                add("music", _bgm.get("file") or _bgm.get("track"),
+                    f"{sp}.bgm")
     if root is not None:
         manifests = []
         if audio.get("narration_manifest"):

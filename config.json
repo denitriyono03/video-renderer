@@ -14,7 +14,8 @@
     "final_preset": "fast"
   },
   "audio": {
-    "bitrate": "256k",
+    "bitrate": "192k",
+    "output_format": "m4a",
     "sample_rate": 48000,
     "loudness_lufs": -16,
     "true_peak_db": -1,
@@ -56,5 +57,71 @@
   "output_dir": "output",
   "work_dir": "work",
   "language": "id",
-  "render_mode": "merge"
+  "render_mode": "merge",
+  "donation": {
+    "_keterangan": "Sisip screenshot donasi Saweria sesudah closing. Taruh screenshot di folder project assets/donation/; tanpa gambar render normal apa adanya. Potongan thanks dirender terpisah parameter persis video utama untuk gabung ffmpeg -c copy. append=true menggabung otomatis stream-copy jadi file baru *-with-donation.mp4. narration_file opsional (TTS terima kasih) + narration_text untuk subtitle potongan thanks.",
+    "enabled": true,
+    "append": false,
+    "dir": "assets/donation",
+    "image": null,
+    "duration_seconds": 8,
+    "title": "Thanks for supporting us",
+    "subtitle": "Terima kasih atas dukungannya",
+    "music_file": null,
+    "music_volume": null,
+    "music_start_seconds": 0,
+    "narration_file": null,
+    "narration_text": null,
+    "fade_seconds": 0.8
+  },
+  "bgm": {
+    "_keterangan": "BGM dinamis per mood scene. Mood di timeline scene/context/part (mis. \"mood\": \"perang\", \"bgm\": \"off\", \"bgm\": {\"mood\": \"horor\", \"volume\": 0.3}). enabled=false = musik tunggal timeline (Rites) seperti lama; nyalakan sesudah asset BGM direview Arthur dan disalin ke project assets/bgm/. Scene tanpa mood = default_mood/default_track, selain itu Rites timeline.",
+    "enabled": false,
+    "crossfade_seconds": 2.5,
+    "volume": null,
+    "default_mood": null,
+    "default_track": null,
+    "tracks": {
+      "perang": {
+        "file": "assets/bgm/perang.flac",
+        "volume": 0.4,
+        "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
+      },
+      "horor": {
+        "file": "assets/bgm/horor.flac",
+        "volume": 0.4,
+        "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
+      },
+      "lucu": {
+        "file": "assets/bgm/lucu.flac",
+        "volume": 0.4,
+        "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
+      },
+      "sedih": {
+        "file": "assets/bgm/sedih.flac",
+        "volume": 0.4,
+        "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
+      },
+      "tegang": {
+        "file": "assets/bgm/tegang.flac",
+        "volume": 0.4,
+        "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
+      },
+      "tenang": {
+        "file": "assets/bgm/tenang.flac",
+        "volume": 0.4,
+        "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
+      },
+      "misteri": {
+        "file": "assets/bgm/misteri.flac",
+        "volume": 0.4,
+        "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
+      },
+      "epik": {
+        "file": "assets/bgm/epik.flac",
+        "volume": 0.4,
+        "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
+      }
+    }
+  }
 }

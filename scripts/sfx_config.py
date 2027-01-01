@@ -14,10 +14,11 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "assets/sfx/sfx_config.json"
 
 
-def load_sfx_config(path=None):
-    p = Path(path) if path else CONFIG_PATH
+def load_sfx_config(path=None, project_root=None):
+    base = Path(project_root) if project_root else ROOT
+    p = Path(path) if path else base / "assets/sfx/sfx_config.json"
     if not p.is_absolute():
-        p = ROOT / p
+        p = base / p
     if not p.is_file():
         raise SystemExit(f"config SFX tidak ada: {p} "
                          f"(timeline audio.sfx_config)")

@@ -91,11 +91,25 @@ entri). Lighting floor config lighting (malam tidak terlalu gelap).
   python3 scripts/render_v5.py proof           # proof timeline.example.json
 Skema timeline.json: lihat scripts/RENDERER.md + README-RENDER.md
 """
-import argparse, hashlib, json, math, os, re, subprocess, sys, threading, time, uuid
+import argparse, hashlib, json, math, os, re, shutil, subprocess, sys, threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+CODE_ROOT = Path(__file__).resolve().parent.parent
+# ROOT = root PROJECT (asset + timeline.json). Default sama dengan
+# folder code untuk project lama yang code+asset-nya menyatu;
+# --project menunjuk folder group terpisah (asset+timeline saja).
+ROOT = CODE_ROOT
+PROJECT_ROOT = ROOT
+
+
+def set_project_root(path=None):
+    """Tetapkan root project; return Path absolutnya."""
+    global ROOT, PROJECT_ROOT
+    PROJECT_ROOT = (Path(os.path.expanduser(str(path))).resolve()
+                    if path else CODE_ROOT)
+    ROOT = PROJECT_ROOT
+    return PROJECT_ROOT
 
 _FC_OPT = None
 def fc_opt():
@@ -221,10 +235,11 @@ try:
                             music_loop_multiplier_expr,
                             singleshot_volume_expr)
 except Exception:  # sfx_config.py tidak ada: config dibaca langsung
-    def load_sfx_config(path=None):
-        p = Path(path) if path else ROOT / "assets/sfx/sfx_config.json"
+    def load_sfx_config(path=None, project_root=None):
+        base = Path(project_root) if project_root else ROOT
+        p = Path(path) if path else base / "assets/sfx/sfx_config.json"
         if not p.is_absolute():
-            p = ROOT / p
+            p = base / p
         return json.loads(p.read_text())
     loop_volume_expr = music_loop_multiplier_expr = None
     singleshot_volume_expr = None
@@ -248,13 +263,22 @@ SPRITE_ANIM_DUR = {"small": 3.8, "medium": 3.2, "large": 4.8}
 CONFIG_REL = "config.json"
 
 
-def load_render_config(path=None):
-    """config.json root project -> dict ({} bila tidak ada).
-    File ada tapi JSON rusak = berhenti dengan pesan jelas, jangan
-    diam-diam render pakai default yang tidak diminta Arthur."""
-    p = Path(path) if path else ROOT / CONFIG_REL
-    if not p.is_absolute():
-        p = ROOT / p
+def load_render_config(path=None, project_root=None):
+    """config.json -> dict ({} bila tidak ada).
+
+    Urutan cari: --config eksplisit (relatif thd project), lalu
+    <project>/config.json, lalu config.json bawaan folder code.
+    Jadi group cukup asset+timeline; config generik ikut code dan
+    hanya perlu disalin ke group bila mau override khusus."""
+    base = Path(project_root) if project_root else ROOT
+    if path:
+        p = Path(os.path.expanduser(str(path)))
+        if not p.is_absolute():
+            p = base / p
+    elif (base / CONFIG_REL).exists():
+        p = base / CONFIG_REL
+    else:
+        p = CODE_ROOT / CONFIG_REL
     if not p.exists():
         return {}
     try:
@@ -276,9 +300,162 @@ CONFIG_ALLOWED_KEYS = {
     "encode", "audio", "subtitle", "transition",
     "sprite_animation_seconds", "sprite_stagger_seconds", "slide",
     "lighting", "output_dir", "work_dir", "language", "render_mode",
+    "donation", "bgm",
 }
-LANGUAGES = ("id", "en")
-RENDER_MODES = ("narrator", "subtitle", "video", "merge", "all",
+# Bahasa DINAMIS (Arthur 2026-12-31): daftar bahasa datang dari
+# timeline audio.languages, bukan daftar tetap di code. Minimal 1,
+# boleh 1 saja, boleh >2 (id, en, en-gb, fr, ja, zh-tw, ...).
+# LANGUAGES hanya contoh/alias lama untuk kompatibilitas test lama.
+LANGUAGES = ("id", "en", "en-gb")
+LANGUAGE_LABELS = {"id": "Bahasa Indonesia", "en": "English",
+                   "en-gb": "English (British)"}
+# Metadata stream MP4 memakai kode ISO 639-2; en/en-gb sama-sama
+# "eng", pembedanya title track. Bahasa tak dikenal -> "und".
+LANGUAGE_STREAM_CODES = {"id": "ind", "en": "eng", "en-gb": "eng",
+                         "fr": "fra", "de": "deu", "es": "spa",
+                         "pt": "por", "ja": "jpn", "ko": "kor",
+                         "zh": "zho", "ar": "ara", "hi": "hin",
+                         "ru": "rus", "it": "ita", "nl": "nld",
+                         "ms": "msa", "th": "tha", "vi": "vie"}
+LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
+
+
+def normalize_language(value):
+    """Kode bahasa kanonis BCP-47 sederhana (en_gb/engb -> en-gb)."""
+    v = str(value or "").strip().lower().replace("_", "-")
+    return {"engb": "en-gb"}.get(v, v)
+
+
+def is_valid_language(value):
+    return bool(LANGUAGE_RE.fullmatch(normalize_language(value)))
+
+
+def language_label(code, spec=None):
+    if isinstance(spec, dict) and spec.get("label"):
+        return str(spec["label"])
+    return LANGUAGE_LABELS.get(normalize_language(code),
+                               normalize_language(code).upper())
+
+
+def language_stream_code(code):
+    code = normalize_language(code)
+    return LANGUAGE_STREAM_CODES.get(code.split("-")[0], "und")
+
+
+def timeline_languages(tl):
+    """[(kode, spec), ...] urutan timeline; error bila 0 bahasa.
+
+    audio.languages adalah sumber kebenaran. Timeline lama tanpa
+    languages tapi punya narration_manifest = 1 bahasa
+    default_language (atau en). Tanpa keduanya = 0 bahasa, ditolak
+    jelas: renderer butuh minimal 1 bahasa."""
+    audio = (tl or {}).get("audio") or {}
+    langs = audio.get("languages")
+    if langs is not None:
+        if not isinstance(langs, dict) or not langs:
+            raise SystemExit(
+                "timeline audio.languages kosong: minimal 1 bahasa "
+                "wajib dideklarasikan, mis. {\"id\": {\"label\": "
+                "\"Bahasa Indonesia\", \"narration_manifest\": "
+                "\"assets/languages/id/manifest.json\"}}")
+        out, seen = [], set()
+        for raw, spec in langs.items():
+            code = normalize_language(raw)
+            if not is_valid_language(code):
+                raise SystemExit(
+                    f"kode bahasa timeline tidak valid: {raw!r} "
+                    "(pakai kode BCP-47, mis. id, en, en-gb, fr, ja)")
+            if code in seen:
+                raise SystemExit(
+                    f"bahasa timeline duplikat sesudah normalisasi: {code}")
+            seen.add(code)
+            out.append((code, spec if isinstance(spec, dict) else {}))
+        return out
+    if audio.get("narration_manifest"):
+        code = normalize_language(audio.get("default_language") or "en")
+        if not is_valid_language(code):
+            raise SystemExit(f"default_language tidak valid: {code!r}")
+        return [(code, {"narration_manifest":
+                         audio["narration_manifest"]})]
+    raise SystemExit(
+        "timeline tidak punya bahasa: isi audio.languages minimal "
+        "1 bahasa (mis. id) dengan narration_manifest-nya")
+
+
+def default_manifest_rel(code):
+    """Layout baru: semua file bahasa di assets/languages/<kode>/."""
+    return f"assets/languages/{normalize_language(code)}/manifest.json"
+
+
+def legacy_manifest_rels(code):
+    """Layout lama yang tetap dibaca (backward compat)."""
+    code = normalize_language(code)
+    if code == "id":
+        return ["assets/narration-id/manifest.json"]
+    if code == "en":
+        return ["assets/narration/manifest.json"]
+    return [f"assets/narration-{code}/manifest.json"]
+
+
+def manifest_rel_for(tl, code, project_root=None):
+    """Path manifest bahasa: deklarasi timeline menang; tanpa
+    deklarasi pakai layout baru, jatuh ke layout lama bila file
+    barunya belum ada tapi file lamanya ada."""
+    code = normalize_language(code)
+    specs = dict(timeline_languages(tl))
+    spec = specs.get(code) or {}
+    if spec.get("narration_manifest"):
+        return spec["narration_manifest"]
+    if spec.get("dir"):
+        return str(Path(spec["dir"]) / "manifest.json")
+    audio = (tl or {}).get("audio") or {}
+    if len(specs) == 1 and audio.get("narration_manifest"):
+        return audio["narration_manifest"]
+    base = Path(project_root) if project_root else ROOT
+    new = default_manifest_rel(code)
+    if (base / new).exists():
+        return new
+    for old in legacy_manifest_rels(code):
+        if (base / old).exists():
+            return old
+    return new
+
+
+def manifest_duration_mismatches(base_rows, other_rows,
+                                 turn_numbers=None,
+                                 per_turn_tolerance=0.20,
+                                 cumulative_tolerance=0.35):
+    """Bandingkan slot turn (duration+pause_after) dua manifest.
+
+    Mode all memakai satu timing video untuk semua track YouTube,
+    jadi manifest bahasa lain wajib match manifest bahasa terpilih.
+    Return daftar pesan mismatch (kosong = match); drift tidak boleh
+    diam-diam diserap silence/atempo tanpa laporan."""
+    def slot(row):
+        return float(row.get("duration") or 0.0) + float(
+            row.get("pause_after", 0.3) or 0.0)
+    wanted = (sorted(turn_numbers) if turn_numbers is not None
+              else sorted(set(base_rows) & set(other_rows)))
+    problems, drift, worst = [], 0.0, (0.0, None)
+    for n in wanted:
+        if n not in base_rows or n not in other_rows:
+            problems.append(f"turn {n} hilang di salah satu manifest")
+            continue
+        diff = slot(other_rows[n]) - slot(base_rows[n])
+        drift += diff
+        if abs(diff) > abs(worst[0]):
+            worst = (diff, n)
+        if abs(diff) > per_turn_tolerance:
+            problems.append(
+                f"turn {n} slot beda {diff:+.3f} dtk "
+                f"(toleransi {per_turn_tolerance:.2f} dtk)")
+    if abs(drift) > cumulative_tolerance:
+        problems.append(
+            f"drift kumulatif {drift:+.3f} dtk "
+            f"(toleransi {cumulative_tolerance:.2f} dtk; "
+            f"turn terburuk {worst[1]} {worst[0]:+.3f} dtk)")
+    return problems
+RENDER_MODES = ("narrator", "subtitle", "audio", "video", "merge", "all",
                 "merge-all")
 
 
@@ -326,15 +503,212 @@ def speaker_label(speaker):
             % len(SPEAKER_PALETTE)]
     return label, color, inner
 
+def _cfg_number(section, key, value, lo, hi, path, integer=False):
+    """Angka config harus dalam rentang; pesan error menyebut
+    config.json + jalur key + nilai yang salah (validasi cepat,
+    gagal sebelum render berjalan)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SystemExit(
+            f"config.json ({path}): {section}.{key} wajib angka, "
+            f"dapat {value!r}")
+    if integer and int(value) != value:
+        raise SystemExit(
+            f"config.json ({path}): {section}.{key} wajib bilangan bulat, "
+            f"dapat {value!r}")
+    if not (lo <= float(value) <= hi):
+        raise SystemExit(
+            f"config.json ({path}): {section}.{key} harus {lo}..{hi}, "
+            f"dapat {value!r}")
+    return value
+
+
+def _cfg_text(section, key, value, path, allowed=None):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise SystemExit(
+            f"config.json ({path}): {section}.{key} wajib teks non-kosong, "
+            f"dapat {value!r}")
+    if allowed and value.strip().lower() not in allowed:
+        raise SystemExit(
+            f"config.json ({path}): {section}.{key} harus salah satu dari "
+            f"{sorted(allowed)}, dapat {value!r}")
+    return value
+
+
+def validate_render_values(cfg, path="config.json"):
+    """Rentang nilai config rendering. Error menyebut file+key+nilai
+    sehingga cepat ketahuan sebelum render panjang dimulai."""
+    res = cfg.get("resolution") or {}
+    if res:
+        w = _cfg_number("resolution", "width", res.get("width"), 16, 7680, path)
+        _cfg_number("resolution", "height", res.get("height"), 16, 4320, path)
+        if w is not None and int(w) % 2:
+            raise SystemExit(
+                f"config.json ({path}): resolution.width harus genap "
+                f"(encoder yuv420p), dapat {w}")
+    _cfg_number("", "fps", cfg.get("fps"), 1, 60, path)
+    # Rentang longgar: config lama Group 1-21 tetap jalan
+    # (supersample 1.25/1.5, jobs 2). Yang ditolak hanya nilai
+    # yang jelas salah (supersample 0, jobs negatif).
+    _cfg_number("", "supersample", cfg.get("supersample"), 0.5, 4.0, path)
+    # jobs=0 bukan error: renderer memprosesnya jadi 1 (perilaku
+    # lama). Job negatif / bukan bilangan bulat = salah ketik.
+    if cfg.get("jobs") is not None:
+        _jobs = _cfg_number("", "jobs", cfg.get("jobs"), 0, 64, path,
+                            integer=True)
+        if _jobs == 0:
+            print("PERINGATAN: config jobs=0 -> diproses sebagai 1 "
+                  "worker", flush=True)
+    enc = cfg.get("encode") or {}
+    if enc:
+        _cfg_number("encode", "segment_crf", enc.get("segment_crf"),
+                    0, 51, path)
+        _cfg_number("encode", "final_crf", enc.get("final_crf"), 0, 51, path)
+        _cfg_text("encode", "segment_preset", enc.get("segment_preset"), path)
+        _cfg_text("encode", "final_preset", enc.get("final_preset"), path)
+    aud = cfg.get("audio") or {}
+    if aud:
+        _cfg_number("audio", "sample_rate", aud.get("sample_rate"),
+                    8000, 192000, path, integer=True)
+        _cfg_number("audio", "loudness_lufs", aud.get("loudness_lufs"),
+                    -70, 0, path)
+        _cfg_number("audio", "true_peak_db", aud.get("true_peak_db"),
+                    -9, 0, path)
+        _cfg_text("audio", "output_format", aud.get("output_format"),
+                  path, allowed={"wav", "m4a"})
+        _cfg_number("audio", "oneshot_pause_tail_seconds",
+                    aud.get("oneshot_pause_tail_seconds"), 0, 30, path)
+        _cfg_text("audio", "oneshot_pause_mode",
+                  aud.get("oneshot_pause_mode"), path,
+                  allowed=("pause-narration",))
+        _cfg_text("audio", "bitrate", aud.get("bitrate"), path)
+    sub = cfg.get("subtitle") or {}
+    if sub:
+        _cfg_number("subtitle", "font_size_pt", sub.get("font_size_pt"),
+                    8, 200, path)
+    tr = cfg.get("transition") or {}
+    if tr:
+        _cfg_text("transition", "type", tr.get("type"), path,
+                  allowed=("crossfade",))
+        _cfg_number("transition", "duration_seconds",
+                    tr.get("duration_seconds"), 0.1, 4.0, path)
+    spr = cfg.get("sprite_animation_seconds") or {}
+    if isinstance(spr, dict):
+        for _k, _v in spr.items():
+            if _k == "stagger_seconds":
+                continue
+            _cfg_number("sprite_animation_seconds", _k, _v, 0.1, 60, path)
+    _cfg_number("", "sprite_stagger_seconds", cfg.get("sprite_stagger_seconds"),
+                0, 60, path)
+    sl = cfg.get("slide") or {}
+    if sl:
+        _cfg_number("slide", "speed_px_s", sl.get("speed_px_s"), 0.1, 10000, path)
+        _cfg_number("slide", "ease_seconds", sl.get("ease_seconds"), 0, 60, path)
+        _cfg_number("slide", "reuse_speed_factor",
+                    sl.get("reuse_speed_factor"), 0.01, 4.0, path)
+        _cfg_text("slide", "continuation", sl.get("continuation"), path,
+                  allowed=set(SLIDE_MODES))
+        _cfg_text("slide", "terrain_animation", sl.get("terrain_animation"),
+                  path, allowed=set(TERRAIN_ANIMATIONS))
+    lit = cfg.get("lighting") or {}
+    if lit:
+        for _k in ("min_brightness", "sprite_min_brightness",
+                   "indoor_brightness", "max_brightness"):
+            _cfg_number("lighting", _k, lit.get(_k), -1.0, 1.0, path)
+        for _k in ("gamma_floor", "indoor_gamma", "max_gamma"):
+            _cfg_number("lighting", _k, lit.get(_k), 0.1, 3.0, path)
+        for _k in ("saturation_floor", "max_saturation"):
+            _cfg_number("lighting", _k, lit.get(_k), 0.0, 3.0, path)
+        _cfg_text("lighting", "vignette", lit.get("vignette"), path)
+    don = cfg.get("donation") or {}
+    if don:
+        if not isinstance(don, dict):
+            raise SystemExit(
+                f"config.json ({path}): donation wajib object, "
+                f"dapat {don!r}")
+        for _k in ("enabled", "append"):
+            if don.get(_k) is not None and not isinstance(don[_k], bool):
+                raise SystemExit(
+                    f"config.json ({path}): donation.{_k} wajib "
+                    f"true/false, dapat {don[_k]!r}")
+        _cfg_number("donation", "duration_seconds",
+                    don.get("duration_seconds"), 2, 120, path)
+        _cfg_number("donation", "fade_seconds",
+                    don.get("fade_seconds"), 0, 5, path)
+        _cfg_number("donation", "music_volume",
+                    don.get("music_volume"), 0, 2, path)
+        _cfg_number("donation", "music_start_seconds",
+                    don.get("music_start_seconds"), 0, 3600, path)
+        for _k in ("dir", "title", "subtitle", "music_file",
+                   "narration_file", "narration_text"):
+            if don.get(_k) is not None:
+                _cfg_text("donation", _k, don.get(_k), path)
+        _img = don.get("image")
+        if _img is not None and not (
+                isinstance(_img, str)
+                or (isinstance(_img, list)
+                    and all(isinstance(x, str) for x in _img))):
+            raise SystemExit(
+                f"config.json ({path}): donation.image wajib teks "
+                f"atau daftar teks, dapat {_img!r}")
+    bgm = cfg.get("bgm") or {}
+    if bgm:
+        if not isinstance(bgm, dict):
+            raise SystemExit(
+                f"config.json ({path}): bgm wajib object, dapat {bgm!r}")
+        if bgm.get("enabled") is not None and not isinstance(
+                bgm["enabled"], bool):
+            raise SystemExit(
+                f"config.json ({path}): bgm.enabled wajib true/false, "
+                f"dapat {bgm['enabled']!r}")
+        _cfg_number("bgm", "crossfade_seconds",
+                    bgm.get("crossfade_seconds"), 0, 15, path)
+        _cfg_number("bgm", "volume", bgm.get("volume"), 0, 2, path)
+        for _k in ("default_mood", "default_track"):
+            if bgm.get(_k) is not None:
+                _cfg_text("bgm", _k, bgm.get(_k), path)
+        tracks = bgm.get("tracks") or {}
+        if not isinstance(tracks, dict):
+            raise SystemExit(
+                f"config.json ({path}): bgm.tracks wajib object "
+                f"mood->track, dapat {tracks!r}")
+        for _mood, _track in tracks.items():
+            if isinstance(_track, str):
+                if not _track.strip():
+                    raise SystemExit(
+                        f"config.json ({path}): bgm.tracks.{_mood} "
+                        "wajib path track non-kosong")
+            elif isinstance(_track, dict):
+                if _track.get("file") is not None:
+                    _cfg_text(f"bgm.tracks.{_mood}", "file",
+                              _track.get("file"), path)
+                _cfg_number(f"bgm.tracks.{_mood}", "volume",
+                            _track.get("volume"), 0, 2, path)
+                if _track.get("credit") is not None:
+                    _cfg_text(f"bgm.tracks.{_mood}", "credit",
+                              _track.get("credit"), path)
+            else:
+                raise SystemExit(
+                    f"config.json ({path}): bgm.tracks.{_mood} wajib "
+                    f"teks path atau object, dapat {_track!r}")
+    for _k in ("output_dir", "work_dir"):
+        _cfg_text("", _k, cfg.get(_k), path)
+    return cfg
+
+
 def validate_render_config(cfg, path="config.json"):
     if cfg.get("language") is not None and \
-            str(cfg["language"]).lower() not in LANGUAGES:
+            not is_valid_language(cfg["language"]):
         raise SystemExit(
-            f"config language harus id atau en, dapat {cfg['language']!r}")
+            "config language harus kode bahasa valid (mis. id, en, "
+            f"en-gb, fr), dapat {cfg['language']!r}")
     if cfg.get("render_mode") is not None and \
             str(cfg["render_mode"]).lower() not in RENDER_MODES:
         raise SystemExit(
-            "config render_mode harus narrator/subtitle/video/merge/"
+            "config render_mode harus narrator/subtitle/audio/video/merge/"
             f"all/merge-all, dapat {cfg['render_mode']!r}")
     extra = sorted(set(cfg) - CONFIG_ALLOWED_KEYS)
     if extra:
@@ -347,6 +721,7 @@ def validate_render_config(cfg, path="config.json"):
             "work_dir). Data cerita termasuk grouping Context wajib "
             "di timeline.json (parts.<part>.contexts). Pasang patch "
             "config bersih atau pindahkan field itu ke timeline.json.")
+    validate_render_values(cfg, path)
     return cfg
 
 
@@ -357,6 +732,84 @@ def _cfg_get(cfg, *keys, default=None):
             return default
         cur = cur[k]
     return cur
+
+
+# ---------- preflight: gagal cepat sebelum kerja mahal ----------
+def timeline_uses_webm(tl):
+    """True bila timeline memakai overlay (input libvpx-vp9) atau
+    merujuk file .webm di mana pun."""
+    def _walk(x):
+        if isinstance(x, dict):
+            if x.get("overlays"):
+                return True
+            return any(_walk(v) for v in x.values())
+        if isinstance(x, list):
+            return any(_walk(v) for v in x)
+        return isinstance(x, str) and x.lower().endswith(".webm")
+    return _walk(tl or {})
+
+
+def preflight_env(need_vp9=False):
+    """Cek tool eksternal yang wajib ada. Error menyebut tool yang
+    hilang supaya tidak gigih di tengah render 2 jam."""
+    problems = []
+    if not shutil.which("ffmpeg"):
+        problems.append("ffmpeg tidak ada di PATH (pasang ffmpeg)")
+    if not shutil.which("ffprobe"):
+        problems.append("ffprobe tidak ada di PATH (pasang ffmpeg)")
+    if not problems and need_vp9:
+        try:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-decoders"],
+                               capture_output=True, text=True, timeout=30)
+            if "libvpx-vp9" not in (r.stdout or ""):
+                problems.append(
+                    "ffmpeg tanpa decoder libvpx-vp9 — overlay WebM "
+                    "alpha tidak bisa dibaca (pasang build ffmpeg "
+                    "dengan libvpx)")
+        except Exception as e:
+            problems.append(f"ffmpeg tidak bisa dijalankan: {e}")
+    if problems:
+        raise SystemExit("Pre-flight GAGAL:\n  " + "\n  ".join(problems))
+    return True
+
+
+def preflight_manifest(tl_path, tl, languages, dummy=False):
+    """Cek manifest narasi bahasa yang akan dirender sebelum mulai.
+    Semua bahasa yang dipakai dilaporkan sekaligus."""
+    declared = [c for c, _ in timeline_languages(tl)]
+    want = [normalize_language(l) for l in (languages or []) if l]
+    if not want:
+        want = list(declared)
+    missing = []
+    for lang in want:
+        if lang not in declared:
+            missing.append(
+                f"bahasa {lang} tidak ada di timeline audio.languages; "
+                f"tersedia {declared}")
+            continue
+        rel = manifest_rel_for(tl, lang, Path(tl_path).parent)
+        p = Path(rel)
+        if not p.is_absolute():
+            p = Path(tl_path).parent / p
+        if dummy:
+            continue
+        if not p.is_file():
+            missing.append(
+                f"manifest narasi bahasa {lang} tidak ada: {p} "
+                "(rekam/finalisasi voice dulu; uji scene pendek: "
+                "--dummy-manifest)")
+            continue
+        try:
+            rows = json.loads(p.read_text())
+        except Exception as e:
+            missing.append(f"manifest narasi {lang} rusak: {p} ({e})")
+            continue
+        if not rows:
+            missing.append(f"manifest narasi {lang} kosong: {p}")
+    if missing:
+        raise SystemExit("Pre-flight GAGAL:\n  " + "\n  ".join(missing))
+    return True
+
 # Narasi anti sibilance Rushing Jetty (mix preview
 # work/preview-narasi-hujan/mix_audio_transisi.py, Arthur 2026-12-24).
 # JANGAN adeclick di sini: input narasi adalah concat demuxer banyak
@@ -469,7 +922,7 @@ def sprite_entry(entry, height_default, character_dir="assets/characters"):
               ("order", "enter_turn", "enter_at", "exit_turn", "exit_at")}
     _extra = {k: entry.get(k) for k in
               ("identity", "position", "layer", "facing", "active",
-               "highlight", "enter_effect", "exit_effect")}
+               "highlight", "enter_effect", "exit_effect", "cluster")}
     size = sprite_size(fn, entry)
     if "/" in fn:
         path = fn if fn.startswith("assets/") else f"assets/{fn}"
@@ -833,6 +1286,149 @@ def clamp_sprite_cx(cx, width, fmt_w=1920):
     return min(max(cx, lo), hi)
 
 
+# --- Portrait Shorts 9:16 (Arthur, 2026-12-31) ---
+# Frame referensi 1080x1920. Sprite diagonal vertikal supaya efek
+# berhadapan tetap terasa di layar HP: 1 center agak atas, 2 satu
+# atas-kiri satu bawah-kanan, 3-4 diagonal bertingkat zigzag.
+# Tinggi medium portrait lebih kecil dari landscape (frame sempit),
+# bawah sprite terakhir berhenti di ~0,82 tinggi frame supaya
+# subtitle aman di bawahnya. Top/sides tidak kepotong (margin).
+PORTRAIT_FMT_W, PORTRAIT_FMT_H = 1080, 1920
+PORTRAIT_MARGIN = 36.0
+# Slot unit posisi (kelompok = satu unit, Arthur 2026-12-31):
+# 1 unit tengah, 2 unit diagonal atas-kiri/bawah-kanan, 3 unit
+# pisah kanan-kiri atas + bawah tengah, 4 unit grid kuadran
+# kanan-kiri atas dan bawah.
+_PORTRAIT_UNIT_SLOTS = {
+    1: [(0.50, 0.42)],
+    2: [(0.30, 0.27), (0.70, 0.63)],
+    3: [(0.28, 0.25), (0.72, 0.25), (0.50, 0.65)],
+    4: [(0.28, 0.25), (0.72, 0.25), (0.28, 0.63), (0.72, 0.63)],
+}
+_PORTRAIT_H = {  # tinggi tampil px @1920 sprite tunggal per jumlah
+    1: {"small": 560, "medium": 860, "large": 980},
+    2: {"small": 500, "medium": 740, "large": 860},
+    3: {"small": 460, "medium": 620, "large": 720},
+    4: {"small": 440, "medium": 600, "large": 700},
+}
+# Anggota cluster berdempetan: offset cx/cy relatif anchor kelompok
+_PORTRAIT_CLUSTER_OFFSETS = {
+    2: [(-0.16, 0.02), (0.16, -0.02)],
+    3: [(-0.23, 0.025), (0.0, -0.025), (0.23, 0.025)],
+    4: [(-0.30, 0.03), (-0.10, -0.03), (0.10, -0.03), (0.30, 0.03)],
+}
+_PORTRAIT_CLUSTER_H = {2: 640, 3: 580, 4: 540}
+
+
+def _portrait_groups(chars, portrait_layout=None):
+    """Kelompok sprite portrait dari timeline.
+
+    portrait_layout.groups = [[identitas/indeks,...],...] menang;
+    selain itu field "cluster" per sprite mengelompokkan nama
+    sama (mis. "kiri-atas", "kanan-bawah", "tengah"); tanpa
+    keduanya tiap sprite unit sendiri. Sprite yang tidak disebut
+    di groups jadi unit sendiri sesudah kelompok. Maks 4 tampil
+    dijaga schema/validator."""
+    layout = portrait_layout or {}
+    groups_spec = layout.get("groups") if isinstance(layout, dict) else None
+    if groups_spec:
+        by_ident = {sprite_identity(c): c for c in chars}
+        used, groups = set(), []
+        for spec in groups_spec:
+            group = []
+            for ref in spec or []:
+                c = (chars[int(ref)] if isinstance(ref, int)
+                     and 0 <= int(ref) < len(chars)
+                     else by_ident.get(str(ref)))
+                if c is not None and id(c) not in used:
+                    group.append(c)
+                    used.add(id(c))
+            if group:
+                groups.append(group)
+        groups += [[c] for c in chars if id(c) not in used]
+        return groups
+    if any(c.get("cluster") for c in chars):
+        groups, seen = [], {}
+        for c in chars:
+            name = c.get("cluster")
+            if name and name in seen:
+                seen[name].append(c)
+            elif name:
+                seen[name] = [c]
+                groups.append(seen[name])
+            else:
+                groups.append([c])
+        return groups
+    return [[c] for c in chars]
+
+
+def layout_sprites_portrait(chars, fmt_w=PORTRAIT_FMT_W,
+                            fmt_h=PORTRAIT_FMT_H, scene_vfx=None,
+                            portrait_layout=None):
+    """Layout portrait Arthur (2026-12-31): cx+cy+height+width.
+
+    1 sprite tengah; 2 diagonal atas-bawah berhadapan; 3-4 pisah
+    kanan-kiri atas dan bawah (grid). Konfigurasi berdempetan:
+    kelompok/cluster = satu unit posisi (mis. 2-3 kiri-atas +
+    sisanya kanan-bawah); 4 berdempetan semua = satu unit di
+    tengah seperti 1 sprite. position.x/y timeline menang atas
+    slot otomatis, tetap di-clamp on-frame dengan margin."""
+    n = len(chars)
+    if not n:
+        return chars
+    groups = _portrait_groups(chars, portrait_layout)
+    slots = _PORTRAIT_UNIT_SLOTS.get(len(groups),
+                                     _PORTRAIT_UNIT_SLOTS[4])
+    # 2 kelompok yang salah satunya cluster: anchor digeser ke
+    # tengah supaya anggota berdempetan tidak keluar frame.
+    if len(groups) == 2 and any(len(g) > 1 for g in groups):
+        slots = [(0.46, 0.29), (0.68, 0.64)]
+    margin = PORTRAIT_MARGIN * fmt_w / PORTRAIT_FMT_W
+    safe_w = fmt_w - 2 * margin
+    for gi, group in enumerate(groups):
+        ax, ay = slots[min(gi, len(slots) - 1)]
+        if len(groups) == 1 and len(group) > 1:
+            ay = 0.42  # cluster semua = 1 unit tengah
+        offsets = _PORTRAIT_CLUSTER_OFFSETS.get(len(group),
+                                                [(0.0, 0.0)] * len(group))
+        for mi, c in enumerate(group):
+            c["vfx"] = sprite_vfx_default(c, scene_vfx)
+            extra = 0.18 if c["vfx"] == "smoke" else 0.0
+            c["_layout_aspect"] = sprite_aspect(c) + extra
+            if len(group) > 1:
+                base_h = _PORTRAIT_CLUSTER_H.get(len(group), 480)
+                base_h += {"small": -80, "medium": 0,
+                           "large": 80}.get(c.get("size", "medium"), 0)
+            else:
+                heights = _PORTRAIT_H.get(n, _PORTRAIT_H[4])
+                base_h = heights.get(c.get("size", "medium"),
+                                     heights["medium"])
+            c["height"] = int(base_h)
+            c["width"] = c["_layout_aspect"] * c["height"]
+            if c["width"] > safe_w:
+                scale = safe_w / c["width"]
+                c["height"] = max(80, int(round(c["height"] * scale)))
+                c["width"] = c["_layout_aspect"] * c["height"]
+            dx, dy = offsets[mi] if len(group) > 1 else (0.0, 0.0)
+            fx, fy = ax + dx, ay + dy
+            pos = c.get("position") or {}
+            if pos.get("x") is not None:
+                fx = float(pos["x"])
+            if pos.get("y") is not None:
+                fy = float(pos["y"])
+            lo = margin + c["width"] / 2.0
+            hi = fmt_w - margin - c["width"] / 2.0
+            c["cx"] = fmt_w / 2.0 if hi < lo else min(
+                max(fx * fmt_w, lo), hi)
+            lo_y = margin + c["height"] / 2.0
+            hi_y = fmt_h - margin - c["height"] / 2.0
+            c["cy"] = fmt_h / 2.0 if hi_y < lo_y else min(
+                max(fy * fmt_h, lo_y), hi_y)
+            c["layout_scale"] = 1.0
+            c["portrait_group"] = gi
+    return chars
+
+
 # Penamaan standar latar/terrain (Arthur, 2026-12-24):
 #   latar   <code>_<condition>_<horizontal|vertical>.png
 #           mis. room01_default_horizontal.png,
@@ -862,19 +1458,254 @@ def terrain_name_parts(filename):
 TRANS_SIDE = TRANSITION_DURATION / 2  # handle crossfade per sisi
 
 
+_PROBE_CACHE = {}
+_PROBE_LOCK = threading.Lock()
+
+
 def probe_dur(p):
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                        "-of", "csv=p=0", str(p)], capture_output=True, text=True)
+    """Durasi media via ffprobe, di-cache per (path, size, mtime_ns).
+
+    Cache pakai sidik jari file supaya file yang ditulis ulang
+    (segmen, mix) TIDAK memakai durasi lama; aset statis (musik, SFX)
+    tidak di-probe ulang berkali-kali dalam satu render."""
+    path = Path(p)
     try:
-        return float(r.stdout.strip())
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = (str(path), -1, -1)
+    with _PROBE_LOCK:
+        hit = _PROBE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                        "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    try:
+        dur = float(r.stdout.strip())
     except Exception:
-        return 0.0
+        dur = 0.0
+    with _PROBE_LOCK:
+        _PROBE_CACHE[key] = dur
+    return dur
+
+
+def uniform_flac_batch(jobs, sample_rate=48000, chunk_size=32):
+    """Normalisasi banyak turn narasi ke FLAC uniform mono
+    frame_size 4096 dalam SATU proses ffmpeg (banyak output),
+    bukan satu proses per turn. Part 1283 turn: ~1283 proses
+    ffmpeg -> ~20 proses.
+
+    PENTING: opsi encoder ditulis PER-OUTPUT (tepat sebelum nama
+    file). Opsi global hanya berlaku ke output PERTAMA; output
+    kedua kembali ke blocksize asal (16384) lalu concat demuxer
+    membuang frame -> narator hilang di scene akhir (bug
+    max_blocksize). Bentuk per-output ini menghasilkan berkas
+    BYTE-IDENTIK dengan jalur konversi satu-file.
+
+    jobs: [(src, outp)]. Output ditulis ke file sementara lalu
+    atomic rename, jadi file setengah tertulis tidak pernah dipakai
+    sebagai cache. Kalau satu batch gagal, fallback per-file supaya
+    file bermasalah ketahuan persis.
+    """
+    todo = [(src, outp) for src, outp in jobs if not Path(outp).exists()]
+    if not todo:
+        return
+    chunks = [todo[i:i + chunk_size] for i in range(0, len(todo), chunk_size)]
+    for chunk in chunks:
+        cmd = ["ffmpeg", "-y", "-v", "error"]
+        for src, _o in chunk:
+            cmd += ["-i", str(src)]
+        tmps = []
+        for i, (_src, outp) in enumerate(chunk):
+            outp = Path(outp)
+            outp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = outp.with_name(
+                f".{outp.stem}.{os.getpid()}.{i}.tmp.flac")
+            tmps.append((tmp, outp))
+            cmd += ["-map", f"{i}:a",
+                    "-ar", str(sample_rate), "-ac", "1",
+                    "-c:a", "flac", "-frame_size", "4096",
+                    str(tmp)]
+        try:
+            run(cmd, f"audio: normalisasi FLAC narasi ({len(chunk)} turn)")
+            for tmp, outp in tmps:
+                os.replace(tmp, outp)
+        except SystemExit:
+            # fallback: satu file satu proses supaya file rusaknya
+            # terisolasi (pesan error menyebut file)
+            for tmp, outp in tmps:
+                try:
+                    tmp.unlink()
+                except FileNotFoundError:
+                    pass
+            for src, outp in chunk:
+                outp = Path(outp)
+                if outp.exists():
+                    outp.unlink()
+                outp.parent.mkdir(parents=True, exist_ok=True)
+                run(["ffmpeg", "-y", "-v", "error", "-i", str(src),
+                     "-ar", str(sample_rate), "-ac", "1",
+                     "-c:a", "flac", "-frame_size", "4096",
+                     str(outp)], f"audio: normalisasi FLAC {src}")
+
+
+def checkpoint_fresh(meta, fingerprints):
+    """True bila checkpoint boleh dipakai.
+
+    Hash sudah memuat size+mtime aset, tapi keduanya hanya presisi
+    detik: aset di-ekspor ulang dengan ukuran SAMA dalam sedetik yang
+    sama tidak mengubah hash. Sidik jari isi (8KB awal/akhir)
+    menutup celah itu. Checkpoint lama (tanpa sidik jari isi) tetap
+    dipakai — backward compatible, tidak render ulang yang valid.
+    """
+    if not isinstance(meta, dict):
+        return False
+    prev = meta.get("content") or {}
+    if not prev:
+        return True
+    if not all(k in prev for k in fingerprints):
+        return True
+    return all(prev[k] == v for k, v in fingerprints.items())
+
+
+def content_fingerprint(path, span=8192):
+    """Sidik jari isi file murah: ukuran + 8KB awal + 8KB akhir.
+
+    Dipakai sebagai verifikasi tambahan checkpoint: file dengan
+    ukuran dan mtime SAMA tapi isi berbeda (aset di-ekspor ulang
+    dalam sedetik yang sama) tidak boleh memakai checkpoint basi.
+    Kosong ("") bila file tidak bisa dibaca."""
+    try:
+        p = Path(path)
+        size = p.stat().st_size
+        h = hashlib.sha256()
+        h.update(str(size).encode())
+        with p.open("rb") as fh:
+            head = fh.read(span)
+            h.update(head)
+            if size > span:
+                fh.seek(-min(span, size), os.SEEK_END)
+                h.update(fh.read(span))
+        return h.hexdigest()[:32]
+    except Exception:
+        return ""
+
+
+def lotm_env():
+    """Env checkpoint segmen/subsegmen (Arthur 2026-12-30).
+
+    LOTM_SEG_TARGET: target grouping segmen (detik), scene utuh.
+    LOTM_SUBSEG: ukuran subsegmen checkpoint di dalam segmen (detik).
+    LOTM_SUBSEG_LEGACY: ukuran subsegmen lama (koma) yang tetap
+      diterima valid saat resume, mis. "15,10".
+    LOTM_SEG_PRESERVE: jumlah subsegmen yang dipertahankan; tafsir
+      aman = checkpoint subsegmen valid TIDAK dihapus sesudah segmen
+      selesai (preserve semua, minimal N terakhir), supaya resume /
+      audit tidak kehilangan checkpoint. Tidak pernah menghapus.
+    """
+    def _f(name, default=0.0):
+        try:
+            v = float(os.environ.get(name, "") or default)
+            return v if v > 0 else default
+        except Exception:
+            return default
+    legacy = []
+    for part in str(os.environ.get("LOTM_SUBSEG_LEGACY", "")).split(","):
+        try:
+            v = float(part.strip())
+            if v > 0:
+                legacy.append(v)
+        except Exception:
+            pass
+    try:
+        preserve = int(float(os.environ.get("LOTM_SEG_PRESERVE", "") or 0))
+    except Exception:
+        preserve = 0
+    return {"seg_target": _f("LOTM_SEG_TARGET"),
+            "subseg": _f("LOTM_SUBSEG"),
+            "legacy": legacy,
+            "preserve": max(0, preserve)}
 
 
 def img_size(p):
     from PIL import Image
     with Image.open(p) as im:
         return im.size
+
+
+# ---------- profiling fase render ----------
+# K Enhancement-1: "profiling dulu". Tanpa angka durasi per fase,
+# optimasi.speed hanya tebakan. Profiler ini mengukur waktu tiap
+# fase (segmen, FLAC narasi, concat, mix, loudnorm, encode final)
+# tanpa mengubah hasil render sama sekali.
+_PHASES = {}
+_PHASE_LOCK = threading.Lock()
+
+
+class Phase:
+    """Konteks pengukur waktu fase.
+
+    Pakai:  with Phase("audio: mix"): ... """
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        self.t0 = time.time()
+        return self
+
+    def __exit__(self, *exc):
+        dt = time.time() - self.t0
+        with _PHASE_LOCK:
+            e = _PHASES.setdefault(self.name, {"total": 0.0, "n": 0})
+            e["total"] += dt
+            e["n"] += 1
+        return False
+
+
+def profile_report():
+    """Ringkasan durasi per fase (detik), terbesar dulu."""
+    with _PHASE_LOCK:
+        items = [(k, v["total"], v["n"]) for k, v in _PHASES.items()]
+    items.sort(key=lambda x: -x[1])
+    return items
+
+
+def print_profile():
+    """Cetak ringkasan profiling ke stderr.
+
+    Aktif: env LOTM_PROFILE=1 (default: senyap supaya output
+    render tidak berubah untuk skrip lain)."""
+    if os.environ.get("LOTM_PROFILE", "").strip().lower() not in (
+            "1", "true", "yes"):
+        return
+    items = profile_report()
+    if not items:
+        return
+    total = sum(t for _n, t, _c in items)
+    print("\n== profiling (detik) ==", file=sys.stderr)
+    for name, t, n in items:
+        pct = (t / total * 100) if total else 0.0
+        print(f"  {name:<34} {t:8.1f} dtk  {pct:5.1f}%  x{n}", file=sys.stderr)
+    print(f"  {'TOTAL':<34} {total:8.1f} dtk", file=sys.stderr)
+
+
+def filter_threads():
+    """Jumlah thread filter graph.
+
+    Hardcode "4" sebelumnya memboroskan CPU di mesin 8-10 core
+    (MacBook Air M-series). Jumlah thread TIDAK mengubah hasil
+    visual/audio (pembagian kerja per frame, bukan per filter),
+    jadi aman dituning. Override: env LOTM_FILTER_THREADS.
+    0 = pakai default ffmpeg (jumlah core)."""
+    env = os.environ.get("LOTM_FILTER_THREADS", "").strip()
+    if env:
+        try:
+            n = int(env)
+            if n > 0:
+                return ["-filter_complex_threads", str(n)]
+        except ValueError:
+            pass
+    return []
 
 
 def run(cmd, label="", total_s=0.0, base_pct=0.0, span_pct=0.0,
@@ -915,6 +1746,17 @@ def run(cmd, label="", total_s=0.0, base_pct=0.0, span_pct=0.0,
     proc.wait()
     err_thread.join()
     err = "".join(err_chunks)
+    # Tutup pipe Popen: kalau tidak, setiap run() meninggalkan file
+    # descriptor terbuka (ResourceWarning) — render panjang membuka
+    # ratusan proses ffmpeg.
+    try:
+        proc.stdout.close()
+    except Exception:
+        pass
+    try:
+        proc.stderr.close()
+    except Exception:
+        pass
     if proc.returncode != 0:
         print("".join(out_lines)[-2000:], file=sys.stderr)
         print(err[-4000:], file=sys.stderr)
@@ -962,6 +1804,59 @@ class RenderProgress:
 
 def smoother_expr(u):
     return f"({u}*{u}*{u}*({u}*({u}*6-15)+10))"
+
+
+# --- Portrait v4 (Arthur, 2026-12-31): sprite muncul dari TENGAH
+# frame lalu glide ke posisi akhir, animasi lebih smooth. Penyebab
+# judder v3: travel glide lama cuma ~52px selama 3,2 dtk (langkah
+# <0,3px/frame, posisi integer overlay/crop melompat tiap beberapa
+# frame), scale eval membulat tak beraturan, fade linear tak sinkron
+# easing posisi. Perbaikan: travel besar tengah->akhir selama
+# 1,2-1,8 dtk (langkah kontinu tiap frame), ekspresi posisi presisi
+# float + geser subpixel crop exact=1, scale lanczos ukuran
+# genap, crop latar/terrain exact=1, easing smootherstep (turunan
+# nol di awal+akhir, tanpa hentakan) untuk posisi+scale, fade
+# durasi sama persis dengan glide.
+PORTRAIT_ENTER_DUR = {"small": 1.2, "medium": 1.5, "large": 1.8}
+
+
+def portrait_enter_dur(size):
+    """Durasi glide masuk portrait per ukuran sprite (1,2-1,8 dtk)."""
+    return PORTRAIT_ENTER_DUR.get(size, 1.5)
+
+
+def portrait_glide_exprs(cx1, cy1, cw, ch, t0, dur, reverse=False):
+    """Ekspresi center sprite portrait: tengah frame -> (cx1, cy1).
+
+    Posisi akhir yang memang di tengah (jarak <8px canvas) tetap
+    konstan (cukup fade+scale halus di tempat). Presisi float
+    2 desimal supaya langkah antar frame tidak terkuantisasi
+    integer sebelum geser subpixel diterapkan."""
+    cx0, cy0 = cw / 2.0, ch / 2.0
+    if abs(cx1 - cx0) < 8 and abs(cy1 - cy0) < 8:
+        return f"{cx1:.2f}", f"{cy1:.2f}"
+    u = f"clip((t-{t0:.3f})/{dur:.3f},0,1)"
+    e = smoother_expr(u)
+    if reverse:  # keluar: posisi akhir -> kembali ke tengah
+        return (f"({cx1:.2f}+({cx0 - cx1:.2f})*{e})",
+                f"({cy1:.2f}+({cy0 - cy1:.2f})*{e})")
+    return (f"({cx0:.2f}+({cx1 - cx0:.2f})*{e})",
+            f"({cy0:.2f}+({cy1 - cy0:.2f})*{e})")
+
+
+def subpixel_shift_chain(cx_expr, cy_expr):
+    """Filter crop exact=1 offset negatif: geser isi subpixel.
+
+    Overlay ffmpeg hanya menerima posisi integer; bagian pecahan
+    posisi diterapkan dengan menggeser isi di dalam frame sprite
+    (crop exact=1 interpolasi subpixel, offset -pecahan),
+    overlay-nya sendiri di floor(posisi). Hasil: gerak kontinu
+    <1px, tidak melompat integer. Tanpa pad: pad sesudah scale
+    eval gagal (ukuran frame berubah tanpa reinit filtergraph).
+    cx_expr/cy_expr = ekspresi center (boleh mengandung t)."""
+    fx = f"(({cx_expr})-iw/2-floor(({cx_expr})-iw/2))"
+    fy = f"(({cy_expr})-ih/2-floor(({cy_expr})-ih/2))"
+    return f"crop=w=iw:h=ih:x='-{fx}':y='-{fy}':exact=1"
 
 
 def ease_expr(kind, dur):
@@ -1360,23 +2255,42 @@ class Renderer:
                  seg_preset="", final_preset="", height=0,
                  seg_crf="", final_crf="", config=None,
                  scene_sel=None, context_name="", exact_slice=False,
-                 language=None, render_mode=None):
+                 language=None, render_mode=None, project=None,
+                 audio_format=None, aspect=None, donation=None,
+                 donation_image=None, donation_narration=None,
+                 donation_append=None, bgm_opt=None):
         self.mode = mode          # production | draft | preview | proof
         self.part = part
+        # Code terpisah dari project group (Arthur 2026-12-31):
+        # --project menunjuk folder asset+timeline; tanpa itu root
+        # project = folder code (project lama menyatu tetap jalan).
+        self.project_root = set_project_root(project)
+        self.code_root = CODE_ROOT
+        # Portrait Shorts 9:16 (Arthur, 2026-12-31): --aspect
+        # portrait memakai timeline-portrait.json bila ada (timeline
+        # landscape existing tidak diganggu), sprite diagonal,
+        # latar utuh crop portrait slide kanan-kiri, terrain satu lapis.
+        self.aspect = str(aspect or "landscape").strip().lower()
+        if self.aspect not in ("landscape", "portrait"):
+            raise SystemExit(
+                f"aspect harus landscape/portrait, dapat {aspect!r}")
+        self.portrait = self.aspect == "portrait"
         # config.json (Arthur 2026-12-24); argumen eksplisit menang.
-        self.cfg = config if isinstance(config, dict) else load_render_config(config)
+        self.cfg = config if isinstance(config, dict) else load_render_config(
+            config, self.project_root)
         cfg = self.cfg
         self.render_mode = str(
             render_mode or cfg.get("render_mode") or "merge").lower()
         if self.render_mode not in RENDER_MODES:
             raise SystemExit(
-                "render_mode harus narrator/subtitle/video/merge/all/"
+                "render_mode harus narrator/subtitle/audio/video/merge/all/"
                 f"merge-all, dapat {self.render_mode!r}")
-        self.language = str(
-            language or cfg.get("language") or "").lower() or None
-        if self.language is not None and self.language not in LANGUAGES:
+        self.language = normalize_language(
+            language or cfg.get("language") or "") or None
+        if self.language is not None and not is_valid_language(self.language):
             raise SystemExit(
-                f"language harus id atau en, dapat {self.language!r}")
+                "language harus kode bahasa valid (mis. id, en, "
+                f"en-gb, fr), dapat {self.language!r}")
         global FPS
         FPS = int(_cfg_get(cfg, "fps", default=FPS))
         if not 1 <= FPS <= 60:
@@ -1384,7 +2298,16 @@ class Renderer:
         self.fps = FPS
         self.jobs = max(1, int(jobs if jobs is not None
                                else _cfg_get(cfg, "jobs", default=2)))
-        self.audio_bitrate = str(_cfg_get(cfg, "audio", "bitrate", default="256k"))
+        self.audio_bitrate = str(_cfg_get(cfg, "audio", "bitrate", default="192k"))
+        # Format output audio final (Arthur 2026-12-31): config
+        # audio.output_format wav|m4a, default m4a, CLI menang.
+        self.audio_format = str(
+            audio_format or _cfg_get(cfg, "audio", "output_format",
+                                     default="m4a")).lower()
+        if self.audio_format not in ("wav", "m4a"):
+            raise SystemExit(
+                "audio output_format harus wav atau m4a, dapat "
+                f"{self.audio_format!r}")
         self.sample_rate = int(_cfg_get(cfg, "audio", "sample_rate", default=48000))
         self.loudness_lufs = float(_cfg_get(cfg, "audio", "loudness_lufs", default=-16))
         self.true_peak_db = float(_cfg_get(cfg, "audio", "true_peak_db", default=-1))
@@ -1469,17 +2392,22 @@ class Renderer:
         for _k, _v in (_cfg_get(cfg, "sprite_animation_seconds", default={}) or {}).items():
             if _k in self.sprite_anim_dur and _v is not None:
                 self.sprite_anim_dur[_k] = float(_v)
-        self.output_dir = ROOT / str(_cfg_get(cfg, "output_dir", default="output"))
-        self.work_root = ROOT / str(_cfg_get(cfg, "work_dir", default="work"))
+        self.output_dir = self._project_path(
+            _cfg_get(cfg, "output_dir", default="output"))
+        self.work_root = self._project_path(
+            _cfg_get(cfg, "work_dir", default="work"))
         # Uji scene pendek tanpa manifest narasi (child narasi belum
         # selesai): timing dummy + narasi silence, HANYA bila eksplisit
         # --dummy-manifest; production normal tetap wajib manifest asli.
         self.dummy_manifest = dummy_manifest
         self.dummy_turn_seconds = float(dummy_turn_seconds)
         self.sfx_cfg = None  # diisi sesudah timeline dibaca (path dari timeline)
-        self.tl_path = (ROOT / timeline) if not os.path.isabs(timeline) else Path(timeline)
+        if self.portrait and timeline == "timeline.json" and (
+                self.project_root / "timeline-portrait.json").exists():
+            timeline = "timeline-portrait.json"
+        self.tl_path = self._project_path(timeline)
         if not self.tl_path.exists() and timeline == "timeline.json":
-            alt = ROOT / f"timeline-{part}.json"
+            alt = self.project_root / f"timeline-{part}.json"
             if alt.exists():
                 self.tl_path = alt
         if not self.tl_path.exists():
@@ -1492,24 +2420,19 @@ class Renderer:
                                  "pasang patch renderer lengkap")
             validate_timeline(self.tl)
         _audio_cfg = self.tl.get("audio") or {}
+        # Bahasa dinamis dari timeline, minimal 1 (error jelas bila 0).
+        _declared = timeline_languages(self.tl)
+        self.declared_languages = [c for c, _ in _declared]
+        self.language_specs = dict(_declared)
         if self.language is None:
-            self.language = str(
-                _audio_cfg.get("default_language") or "en").lower()
-        if self.language not in LANGUAGES:
-            raise SystemExit(
-                f"language harus id atau en, dapat {self.language!r}")
-        _langs = _audio_cfg.get("languages") or {}
-        if self.render_mode == "all":
-            _missing = [x for x in LANGUAGES if x not in _langs]
-            if _missing:
-                raise SystemExit(
-                    f"render-mode all butuh manifest id+en di timeline "
-                    f"audio.languages; kurang {_missing} (tanpa ini "
-                    "output bahasa lain bisa jadi duplikat bahasa terpilih)")
-        if _langs and self.language not in _langs:
+            _default = normalize_language(
+                _audio_cfg.get("default_language") or "")
+            self.language = (_default if _default in self.declared_languages
+                             else self.declared_languages[0])
+        if self.language not in self.declared_languages:
             raise SystemExit(
                 f"bahasa {self.language} tidak ada di timeline "
-                f"audio.languages; tersedia {sorted(_langs)}")
+                f"audio.languages; tersedia {self.declared_languages}")
         self.context_list = normalize_contexts(self.tl)
         self.subtitle_key_terms = (
             (self.tl.get("subtitle") or {}).get("key_terms")
@@ -1519,10 +2442,13 @@ class Renderer:
         _sfx_rel = (self.tl.get("audio") or {}).get(
             "sfx_config", "assets/sfx/sfx_config.json")
         self.sfx_cfg_path = _sfx_rel
-        self.sfx_cfg = load_sfx_config(_sfx_rel)
+        self.sfx_cfg = load_sfx_config(_sfx_rel, self.project_root)
         fmt = self.tl.get("format", {})
-        self.fmt_w = fmt.get("width", 1920)
-        self.fmt_h = fmt.get("height", 1080)
+        if self.portrait:
+            self.fmt_w, self.fmt_h = PORTRAIT_FMT_W, PORTRAIT_FMT_H
+        else:
+            self.fmt_w = fmt.get("width", 1920)
+            self.fmt_h = fmt.get("height", 1080)
         cfg_w = cfg_h = 0
         if mode == "production":
             # FHD ringan untuk MacBook Air Arthur render sendiri
@@ -1534,7 +2460,13 @@ class Renderer:
             # config.json (854x480 -> 1920x1080), code tidak disentuh.
             cfg_w = int(_cfg_get(cfg, "resolution", "width", default=0) or 0)
             cfg_h = int(_cfg_get(cfg, "resolution", "height", default=0) or 0)
-            self.W = width or cfg_w or 1920
+            if self.portrait:
+                # config resolution landscape diabaikan di portrait;
+                # produksi 1080x1920, preview --width 540.
+                cfg_w = cfg_h = 0
+                self.W = width or 1080
+            else:
+                self.W = width or cfg_w or 1920
             self.ss = ss or float(_cfg_get(cfg, "supersample", default=1.25))
             self.seg_crf = str(_cfg_get(cfg, "encode", "segment_crf", default=18))
             self.seg_preset = str(_cfg_get(cfg, "encode", "segment_preset",
@@ -1543,12 +2475,12 @@ class Renderer:
             self.fin_preset = str(_cfg_get(cfg, "encode", "final_preset",
                                            default="fast"))
         elif mode == "draft":
-            self.W = width or 960
+            self.W = width or (540 if self.portrait else 960)
             self.ss = ss or 1.25
             self.seg_crf, self.seg_preset = "22", "ultrafast"
             self.fin_crf, self.fin_preset = "30", "ultrafast"
         elif mode == "preview":              # preview low-res 320p (Arthur 2026-12-21)
-            self.W = width or 568
+            self.W = width or (540 if self.portrait else 568)
             self.ss = ss or 1.5
             self.seg_crf, self.seg_preset = "18", "superfast"
             self.fin_crf, self.fin_preset = "20", "superfast"
@@ -1574,9 +2506,10 @@ class Renderer:
         else:
             self.H = even(self.W * self.fmt_h / self.fmt_w)
         self.CW, self.CH = even(self.W * self.ss), even(self.H * self.ss)
-        self.scale = self.H / 1080.0         # skala output thd 1080p (sprite/subtitle)
+        self.scale = self.H / float(self.fmt_h)  # skala output thd frame referensi
         tag = (f"{mode}-{part}" if mode in ("draft", "production")
-               else mode) + f"-{self.language}"
+               else mode) + f"-{self.language}" + (
+                   "-portrait" if self.portrait else "")
         if self.scene_sel:
             # Render per konteks/scene: work dir TERPISAH supaya
             # checkpoint segmen konteks tidak menimpa checkpoint
@@ -1590,8 +2523,19 @@ class Renderer:
         (self.work / "segments").mkdir(parents=True, exist_ok=True)
         (self.work / "cache").mkdir(parents=True, exist_ok=True)
         self.out_override = out
+        # Donasi Saweria (Arthur 2026-12-31): None = ikut config
+        # donation.enabled; tanpa screenshot di assets/donation
+        # render normal apa adanya.
+        self.donation_opt = donation
+        self.donation_image = donation_image
+        self.donation_narration = donation_narration
+        self.donation_append_opt = donation_append
+        # BGM dinamis: None = ikut config bgm.enabled.
+        self.bgm_opt = bgm_opt
         self._normalize_story_format()
         self._load_scenes(seconds, start)
+        if self.render_mode == "all" and not self.dummy_manifest:
+            self._validate_all_language_durations()
         self.seg_groups = self._group_scenes()
         self._validate()
         self._prepare_slide_phases()
@@ -1604,6 +2548,10 @@ class Renderer:
     # kamera, musik/SFX/VFX cue, path aset). Renderer hanya
     # menyediakan mekanik generik: layout sprite, slide/terrain leg,
     # crossfade, mix audio, encode. config.json hanya rendering.
+
+    def _project_path(self, value):
+        q = Path(os.path.expanduser(str(value)))
+        return q if q.is_absolute() else self.project_root / q
 
     def _asset_dir(self, key, default):
         return str((getattr(self, "asset_dirs", {}) or {}).get(key, default))
@@ -1631,12 +2579,8 @@ class Renderer:
                           "blur_image": 0.7, "shadow": shadow}}
 
     def _manifest_rel(self, language=None):
-        audio = self.tl.get("audio") or {}
-        lang = str(language or self.language).lower()
-        spec = (audio.get("languages") or {}).get(lang) or {}
-        return (spec.get("narration_manifest")
-                or audio.get("narration_manifest")
-                or "assets/narration/manifest.json")
+        lang = normalize_language(language or self.language)
+        return manifest_rel_for(self.tl, lang, self.project_root)
 
     def _language_rows(self, language):
         rel = self._manifest_rel(language)
@@ -1648,6 +2592,45 @@ class Renderer:
         part_no = int(self.part.replace("part", ""))
         return {int(r["n"]): r for r in rows
                 if int(r.get("part") or 0) == part_no}
+
+    def all_languages(self):
+        """Bahasa output: persis daftar timeline, urutan timeline.
+
+        1 bahasa -> 1 output per jenis; 3 bahasa -> 3; bahasa apa
+        pun yang dideklarasikan ikut. Minimal 1 ditegakkan
+        timeline_languages()."""
+        declared = getattr(self, "declared_languages", None)
+        if declared:
+            return list(declared)
+        return [c for c, _ in timeline_languages(self.tl)]
+
+    def _validate_all_language_durations(self):
+        """Guard durasi mode all sebelum render segmen mahal.
+
+        Satu video bisu dipakai semua track YouTube, jadi slot turn
+        tiap manifest wajib match bahasa terpilih. Mismatch =
+        berhenti dengan laporan, bukan drift diam-diam."""
+        base = self._language_rows(self.language)
+        turn_numbers = [int(t["n"]) for t in self.turns]
+        problems = []
+        for lang in self.all_languages():
+            if lang == self.language:
+                continue
+            rows = self._language_rows(lang)
+            for msg in manifest_duration_mismatches(
+                    base, rows, turn_numbers):
+                problems.append(f"{lang} vs {self.language}: {msg}")
+        if problems:
+            raise SystemExit(
+                "render-mode all: durasi manifest bahasa tidak match "
+                "timing video; adaptasi/rekam ulang bahasa itu sampai "
+                "slot turn-nya sama, jangan render drift:\n  "
+                + "\n  ".join(problems[:20])
+                + (f"\n  ... dan {len(problems) - 20} mismatch lain"
+                   if len(problems) > 20 else ""))
+        print("durasi manifest mode all match: "
+              + ", ".join(self.all_languages()), flush=True)
+        return True
 
     def _normalize_story_format(self):
         tl = self.tl
@@ -1686,6 +2669,12 @@ class Renderer:
             part_no = int(part_key.replace("part", ""))
             rows = sorted((r for r in rows_all if r["part"] == part_no),
                           key=lambda r: r["n"])
+            # Warisan mood/BGM: Part -> Context -> Scene (Scene menang)
+            _bgm_by_scene = {}
+            for _ctx in part.get("contexts") or []:
+                _a, _b = _ctx["scenes"]
+                for _n in range(_a, _b + 1):
+                    _bgm_by_scene[_n] = _ctx
             # One-shot SFX: narasi DI-PAUSE, bukan ditimpa/ducking
             # saja. Cue after_turn menyisipkan jeda sesudah aba-aba.
             # Cue sync_with_sprite menyisipkan jeda tepat sebelum
@@ -1890,7 +2879,7 @@ class Renderer:
                             and _ev["raw_pos"] <= _first_raw + 0.01):
                         _start = min(_start, _ev["actual_start"])
                 _scene_starts.append(round(_start, 3))
-            scenes, prev_cx, prev_ids = [], {}, set()
+            scenes, prev_cx, prev_cy, prev_ids = [], {}, {}, set()
             for i, sc in enumerate(part["scenes"]):
                 ill = bool(sc.get("illustration"))
                 env = sc.get("environment") or {}
@@ -1928,8 +2917,12 @@ class Renderer:
                     character_dir=self._asset_dir(
                         "character_dir", "assets/characters"))
                     for fn in sprites]
-                layout_sprites(chars, self.fmt_w, close_pairs=getattr(self, 'sprite_close_pairs', []),
-                               scene_close=bool(sc.get("sprite_close")))
+                if getattr(self, "portrait", False):
+                    layout_sprites_portrait(chars, self.fmt_w, self.fmt_h,
+                                            portrait_layout=sc.get("portrait_layout"))
+                else:
+                    layout_sprites(chars, self.fmt_w, close_pairs=getattr(self, 'sprite_close_pairs', []),
+                                   scene_close=bool(sc.get("sprite_close")))
                 # Offset kemunculan sprite target sync dan sprite
                 # lain yang enter_turn-nya sama dengan turn batas
                 # sync: semuanya tampil di titik SFX bunyi, sebelum
@@ -1988,6 +2981,7 @@ class Renderer:
                         "cx_prev": clamp_sprite_cx(
                             prev_cx.get(ident, cx), entry["width"],
                             self.fmt_w),
+                        "cy_prev": prev_cy.get(ident, entry.get("cy")),
                         # baru masuk scene (identitas belum ada di scene
                         # sebelumnya) -> animasi muncul slow; alter ganti
                         # dari karakter sama = berlanjut, tanpa animasi.
@@ -2007,6 +3001,7 @@ class Renderer:
                     else:
                         _first_cx[_idn] = _c["cx"]
                 prev_cx = {sprite_identity(c): c["cx"] for c in chars}
+                prev_cy = {sprite_identity(c): c.get("cy") for c in chars}
                 prev_ids = {sprite_identity(c) for c in chars}
                 bg = sc["background"]
                 sky_cfg = dict(preset.get("sky") or {})
@@ -2139,6 +3134,15 @@ class Renderer:
                     "overlays": overlays, "characters": chars,
                     "global_index": i,
                     "music_cues": music_cues,
+                    # Mood/BGM dinamis efektif (scene > context > part)
+                    "mood": (sc.get("mood")
+                             or (_bgm_by_scene.get(i + 1) or {}).get("mood")
+                             or part.get("mood")),
+                    "bgm": (sc.get("bgm")
+                            if sc.get("bgm") is not None else
+                            (_bgm_by_scene.get(i + 1) or {}).get("bgm")
+                            if (_bgm_by_scene.get(i + 1) or {}).get(
+                                "bgm") is not None else part.get("bgm")),
                     "vfx_cues": sc.get("vfx_cues") or [],
                     # slide stabil + kelanjutan per scene (opsional):
                     # "slide_mode": pingpong|reuse|alter|illustration,
@@ -2195,7 +3199,13 @@ class Renderer:
                                "duration": round(duration, 3),
                                "turns": turns, "scenes": scenes,
                                "music_cues": part_music}
+        # audio WAJIB dipertahankan: _language_rows/build_audio/
+        # build_subtitles membaca audio.languages dari self.tl
+        # sesudah normalisasi. Tanpa ini bahasa lain jatuh ke
+        # fallback audio.narration_manifest dan stem/subtitle
+        # bahasa lain jadi duplikat bahasa fallback.
         self.tl = {"project": tl.get("project"),
+                   "audio": tl.get("audio") or {},
                    "format": {"width": 1920, "height": 1080, "fps": 30,
                               "sprite_max_height_px": 756,
                               "subtitle_pt": 46},
@@ -2462,9 +3472,11 @@ class Renderer:
                     f"scene {bad} di luar {self.part} (ada {total} scene; "
                     f"daftar: --list-scenes {self.part})")
             sel_scenes, sel_turns, cursor = [], [], 0.0
+            _abs_windows = []
             for pos, n in enumerate(self.scene_sel):
                 sc = dict(scenes[n - 1])
                 shift = cursor - sc["start"]
+                _abs_windows.append((sc["start"], sc["end"], shift))
                 sc["start"] += shift; sc["end"] += shift
                 sc["characters"] = [dict(c) for c in sc.get("characters", [])]
                 if pos == 0 and not self.exact_slice:
@@ -2477,6 +3489,16 @@ class Renderer:
                     {**cue, "start": cue["start"] + shift,
                      "end": cue["end"] + shift}
                     for cue in sc.get("sfx_cues", [])]
+                # Music cue scene ikut digeser: kalau tidak, musik
+                # bunyi di detik lama (waktu part) padahal video sudah
+                # di-rebase ke 0 -> audio meleset di scene-jump.
+                sc["music_cues"] = [
+                    {**cue,
+                     **({"start_at": float(cue["start_at"]) + shift}
+                        if cue.get("start_at") is not None else {}),
+                     **({"end_at": float(cue["end_at"]) + shift}
+                        if cue.get("end_at") is not None else {})}
+                    for cue in sc.get("music_cues", [])]
                 for t in turns:
                     if scenes[n - 1]["start"] <= t["start"] < scenes[n - 1]["end"]:
                         sel_turns.append({**t, "start": t["start"] + shift,
@@ -2484,6 +3506,24 @@ class Renderer:
                 cursor = sc["end"]
                 sel_scenes.append(sc)
             scenes, turns, dur = sel_scenes, sel_turns, cursor
+            # Music cue level part (span seluruh part) -> rebase ke
+            # window scene yang dirender; cue yang jatuh di luar
+            # window dibuang (tidak ada gunanya, dan tidak boleh
+            # berbunyi di detik part lama).
+            _part_block = ((self.tl.get("parts") or {}).get(self.part) or {})
+            _part_cues = _part_block.get("music_cues") or []
+            if _part_cues:
+                _rebased = []
+                for cue in _part_cues:
+                    _a = float(cue.get("start_at") or 0.0)
+                    _b = cue.get("end_at")
+                    _b = float(_b) if _b is not None else dur
+                    for _abs_s, _abs_e, _sh in _abs_windows:
+                        if _abs_s - 0.01 <= _a < _abs_e:
+                            _rebased.append({**cue, "start_at": _a + _sh,
+                                             "end_at": _b + _sh})
+                            break
+                _part_block["music_cues"] = _rebased
             print(f"render per konteks: {self.part} scene "
                   f"{self.scene_sel}"
                   f"{' (' + self.context_name + ')' if self.context_name else ''} "
@@ -2498,6 +3538,19 @@ class Renderer:
                     if "exit" in c: c["exit"] -= start
                 for cue in s.get("sfx_cues", []):
                     cue["start"] -= start; cue["end"] -= start
+                for cue in s.get("music_cues", []):
+                    # Potongan --start: musik ikut geser, tidak bunyi
+                    # di detik lama.
+                    if cue.get("start_at") is not None:
+                        cue["start_at"] -= start
+                    if cue.get("end_at") is not None:
+                        cue["end_at"] -= start
+            for cue in (((self.tl.get("parts") or {}).get(self.part) or {})
+                        .get("music_cues") or []):
+                if cue.get("start_at") is not None:
+                    cue["start_at"] -= start
+                if cue.get("end_at") is not None:
+                    cue["end_at"] -= start
             for t in turns:
                 t["start"] -= start; t["end"] -= start
             dur -= start
@@ -2654,13 +3707,17 @@ class Renderer:
         # production: segmen ~60 dtk (checkpoint resume granular di
         # spek rendah, overhead crossfade per batas tetap kecil)
         target = {"production": 60.0, "draft": 75.0}.get(self.mode, 26.0)
+        _env_target = lotm_env()["seg_target"]
+        if _env_target:
+            target = _env_target
         groups, cur, dur = [], [], 0.0
         for sc in self.scenes:
             cur.append(sc); dur += sc["end"] - sc["start"]
             if dur >= target:
                 groups.append(cur); cur, dur = [], 0.0
         if cur:
-            if groups and dur < 25:
+            _tail = min(25.0, target * 0.5) if _env_target else 25.0
+            if groups and dur < _tail:
                 groups[-1].extend(cur)
             else:
                 groups.append(cur)
@@ -2770,7 +3827,10 @@ class Renderer:
                     # ON-FRAME wajib termasuk margin aman, drift
                     # (maks 96px/2), glide masuk (117px ke tengah,
                     # skala 0,88), dan atas/bawah (Arthur, 2026-12-25)
-                    _m = SPRITE_LAYOUT_MARGIN * self.fmt_w / 1920.0
+                    _m = (PORTRAIT_MARGIN if getattr(self, "portrait", False)
+                          else SPRITE_LAYOUT_MARGIN) * self.fmt_w / (
+                              PORTRAIT_FMT_W if getattr(
+                                  self, "portrait", False) else 1920.0)
                     _lo = c["cx"] - c["width"] / 2.0
                     _hi = c["cx"] + c["width"] / 2.0
                     if _lo < _m - 1 or _hi > self.fmt_w - _m + 1:
@@ -2778,14 +3838,15 @@ class Renderer:
                             f"scene {sc.get('id', i)} sprite {c.get('file')} "
                             f"keluar area aman frame x {_lo:.0f}..{_hi:.0f} "
                             f"(margin {_m:.0f}px, DITOLAK)")
-                    _drift_half = 48.0 * self.fmt_w / 1920.0
+                    _drift_half = (0.0 if getattr(self, "portrait", False)
+                                   else 48.0 * self.fmt_w / 1920.0)
                     if (_lo - _drift_half < -1
                             or _hi + _drift_half > self.fmt_w + 1):
                         missing.append(
                             f"scene {sc.get('id', i)} sprite {c.get('file')} "
                             f"drift slide keluar frame (DITOLAK)")
                     _h = float(c.get("height") or 0)
-                    if _h > 1080 - 32:
+                    if _h > self.fmt_h - 32:
                         missing.append(
                             f"scene {sc.get('id', i)} sprite {c.get('file')} "
                             f"tinggi {_h:.0f}px keluar frame vertikal "
@@ -2810,9 +3871,9 @@ class Renderer:
                 missing.append(f"ilustrasi {name} tampil {n}x > maks 1x (DITOLAK)")
         for w in warns:
             print(f"PERINGATAN: {w}", flush=True)
-        if missing:
-            raise SystemExit("Timeline/aset DITOLAK:\n  " + "\n  ".join(missing))
-        # standar aset sprite+terrain (STANDAR-ASET.md)
+        # Standar aset sprite+terrain (STANDAR-ASET.md). Semua
+        # masalah dikumpulkan, THENAK satu kali supaya user tahu
+        # seluruh yang harus diperbaiki dalam satu kali jalan.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from validate_assets import validate_paths
         asset_paths = []
@@ -2825,10 +3886,12 @@ class Renderer:
                 asset_paths.append(self.resolve(_lay["file"]))
             asset_paths += [self.resolve(c["file"])
                             for c in sc.get("characters", [])]
-        bad = validate_paths(sorted(set(asset_paths)))
-        if bad:
-            raise SystemExit("Aset DITOLAK standar:\n  " + "\n  ".join(
-                f"{p.name}: {'; '.join(f)}" for p, f in bad))
+        _existing = [p for p in sorted(set(asset_paths))
+                     if p is not None and Path(p).is_file()]
+        bad = validate_paths(_existing)
+        missing += [f"aset {p.name}: {'; '.join(f)}" for p, f in bad]
+        if missing:
+            raise SystemExit("Timeline/aset DITOLAK:\n  " + "\n  ".join(missing))
 
     # ---------- aset turunan (Pillow, cache) ----------
     def _cache_key(self, *parts):
@@ -2838,8 +3901,17 @@ class Renderer:
         return h.hexdigest()[:16]
 
     def _asset_stamp(self, path):
+        """Sidik jari aset untuk cache turunan + checkpoint.
+
+        Memuat size + mtime (detik) DAN sidik jari isi (8KB awal/
+        akhir). Tanpa bagian isi, aset yang diekspor ulang dengan
+        ukuran SAMA dalam sedikit yang sama menghasilkan cache
+        turunan yang basi (sprite/terrain lama dipakai untuk aset
+        baru) dan checkpoint yang dianggap masih valid.
+        """
         st = path.stat()
-        return f"{path}:{st.st_size}:{int(st.st_mtime)}"
+        return (f"{path}:{st.st_size}:{int(st.st_mtime)}:"
+                f"{content_fingerprint(path)}")
 
     def feathered_sprite(self, char):
         with _CACHE_CREATE_LOCK:
@@ -2848,7 +3920,11 @@ class Renderer:
     def _feathered_sprite_unlocked(self, char):
         from PIL import Image, ImageFilter, ImageChops
         src = self.resolve(char["file"])
-        h = int(min(char.get("height", 640), char.get("max_height", SPRITE_MAX_H)) / 1080.0 * self.CH)
+        _cap = (max(char.get("max_height", SPRITE_MAX_H), 920)
+                if getattr(self, "portrait", False)
+                else char.get("max_height", SPRITE_MAX_H))
+        h = int(min(char.get("height", 640), _cap)
+                / float(self.fmt_h) * self.CH)
         out = self.work / "cache" / f"sprite_{self._cache_key(self._asset_stamp(src), h)}.png"
         if out.exists() and _png_ok(out):
             return out
@@ -3142,10 +4218,123 @@ class Renderer:
               f"offset=({ox},{oy})", flush=True)
         return out, canvas.width, canvas.height, rect
 
+    def _portrait_travel(self):
+        """Travel slide horizontal portrait: 2/3 lebar canvas.
+
+        Canvas latar/terrain = CW + travel, crop-window CW
+        bergeser kanan-kiri sejauh travel (Arthur koreksi
+        2026-12-31 v3: latar horizontal, slide kanan-kiri,
+        bukan atas-bawah)."""
+        return even(self.CW * 2.0 / 3.0)
+
+    def _portrait_crop(self, src, side, canvas_w, canvas_h, alpha=False):
+        """Satu crop portrait UTUH dari aset wide (Arthur koreksi
+        2026-12-31: latar tidak dipotong jadi panel). Aset diskala
+        menutup canvas_w x canvas_h tanpa gepeng, satu irisan
+        dari sisi kiri/kanan/tengah (pan.portrait_side), canvas
+        lebih lebar dari frame untuk slide kanan-kiri.
+        Tidak ada sambungan/garis panel."""
+        from PIL import Image
+        im = Image.open(src).convert("RGBA" if alpha else "RGB")
+        scale = max(canvas_w / im.width, canvas_h / im.height)
+        w = max(canvas_w, int(round(im.width * scale)))
+        h = max(canvas_h, int(round(im.height * scale)))
+        im = im.resize((w, h), Image.LANCZOS)
+        if side == "left":
+            x = 0
+        elif side == "right":
+            x = w - canvas_w
+        else:
+            x = (w - canvas_w) // 2
+        y = (h - canvas_h) // 2
+        return im.crop((x, y, x + canvas_w, y + canvas_h))
+
+    def _portrait_side(self, sc, scene_index):
+        pan = dict(sc.get("pan", {}) or {})
+        side = pan.get("portrait_side") or (
+            "left" if scene_index % 2 == 0 else "right")
+        return side if side in ("left", "right", "center") else "left"
+
+    def portrait_background(self, sc, scene_index=0):
+        """Latar portrait: SATU latar utuh crop portrait, canvas
+        (CW+travel) x CH untuk slide horizontal kanan-kiri pelan.
+        Aset asli tidak diedit, tidak ada panel/garis sambungan."""
+        with _CACHE_CREATE_LOCK:
+            src = self.resolve(sc["background"])
+            side = self._portrait_side(sc, scene_index)
+            CW, CH = self.CW, self.CH
+            canvas_w = CW + self._portrait_travel()
+            key = self._cache_key("portrait-bg-v3",
+                                  self._asset_stamp(src), side, CW, CH)
+            out = self.work / "cache" / f"portrait_bg_{key}.png"
+            if out.exists() and _png_ok(out):
+                return out
+            self._portrait_crop(src, side, canvas_w, CH).save(out)
+            print(f"portrait latar utuh {src.name} sisi={side} "
+                  f"-> {canvas_w}x{CH}", flush=True)
+            return out
+
+    def portrait_terrain(self, sc, scene_index=0):
+        """Terrain portrait: SATU lapis utuh crop portrait sisi
+        sama dengan latar, canvas (CW+travel) x CH transparan,
+        slide horizontal parallax setengah searah latar."""
+        layers = self.terrain_layers(sc)
+        if not layers:
+            return None
+        lay = layers[0][1]
+        if not lay.get("file"):
+            return None
+        with _CACHE_CREATE_LOCK:
+            src = self.resolve(lay["file"])
+            side = self._portrait_side(sc, scene_index)
+            CW, CH = self.CW, self.CH
+            canvas_w = CW + self._portrait_travel()
+            key = self._cache_key("portrait-terrain-v3",
+                                  self._asset_stamp(src), side, CW, CH)
+            out = self.work / "cache" / f"portrait_terrain_{key}.png"
+            if out.exists() and _png_ok(out):
+                return out
+            self._portrait_crop(src, side, canvas_w, CH,
+                                alpha=True).save(out)
+            print(f"portrait terrain utuh {src.name} sisi={side} "
+                  f"-> {canvas_w}x{CH}", flush=True)
+            return out
+
     def bg_travel(self, sc, dur, scene_index=0):
         """Geometri geser latar satu scene (dipakai scene_filter + audit +
         signature checkpoint): axis/sign/travel crop-window latar."""
         CW, CH = self.CW, self.CH
+        if getattr(self, "portrait", False):
+            # Portrait: SATU latar utuh crop portrait (canvas
+            # (CW+travel) x CH, koreksi Arthur latar tidak
+            # dipotong panel), slide kanan-kiri pelan travel
+            # 2/3 CW, kecepatan stabil 36px/dtk @1080 lebar
+            # (terrain setengahnya lewat parallax 0,5 di
+            # scene_filter, searah).
+            pan = dict(sc.get("pan", {}) or {})
+            direction = pan.get("portrait_direction") or (
+                "right" if scene_index % 2 == 0 else "left")
+            if direction not in ("left", "right"):
+                direction = "right"
+            sign = 1 if direction == "right" else -1
+            travel = float(self._portrait_travel())
+            speed_ref = float(pan.get("portrait_speed_px_s") or 36.0)
+            speed_canvas = speed_ref * self.ss * self.scale
+            return {"direction": direction, "axis": "x", "sign": sign,
+                    "travel": travel, "travel_out": travel,
+                    "zoom_r": 1.0, "SW": CW + int(travel), "SH": CH,
+                    "win_w": CW, "win_h": CH,
+                    "excess_x": int(travel), "excess_y": 0,
+                    "excess": travel,
+                    "is_ill": sc.get("type") == "illustration_full",
+                    "standard_horizontal": False,
+                    "standard_vertical": False,
+                    "slide_mode": "pingpong",
+                    "slide_speed_ref": speed_ref,
+                    "slide_speed_canvas": speed_canvas,
+                    "slide_ease": self.slide_ease,
+                    "slide_leg_seconds": travel / max(speed_canvas, 1e-6)
+                    + self.slide_ease}
         pan = dict(sc.get("pan", {}) or {})
         is_ill = sc.get("type") == "illustration_full"
         direction = pan.get("direction") or ("right" if scene_index % 2 == 0 else "left")
@@ -3944,302 +5133,345 @@ class Renderer:
               + (f" alt={Path(_alt_path).name} di t={_t_switch:.1f}dtk"
                  if _alt_path and _t_switch is not None else ""),
               flush=True)
-        cur = None
-        # --- urutan lapis baru: langit sprite belakang -> depan ->
-        #     latar panjang -> terrain belakang -> sprite -> terrain
-        #     depan -> overlay weather (Arthur 2026-12-21) ---
-        _lang_layers = self.langit_layers(sc)
-        _benda = self.benda_langit_list(sc)
-        _efek = self.efek_cahaya_list(sc, _benda)
-        if _lang_layers or _benda or _efek or not sc.get("background"):
-            # alas gradasi weather di belakang sprite langit transparan
-            _meta = _lang_layers[0][1] if _lang_layers else {}
-            base_png = self.sky_base_png(_meta)
-            bi = len([i for i in inputs if i == "-i"])
-            inputs += ["-i", str(base_png)]
-            filters.append(f"[{bi}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
-                           f"format=rgba[skybase{idx}]")
-            cur = f"skybase{idx}"
-        # --- efek cahaya ANIMASI (glow/sinar/flicker berdenyut) di
-        #     belakang benda langit; cahaya bukan sprite statis ---
-        for _ei, _ef in enumerate(_efek):
-            _clip = self.efek_cahaya_clip(_ef)
-            _esz = even(_ef["ukuran"] / self.fmt_w * CW)
-            _ex = _ef["cx"] * CW - _esz / 2
-            _ey = _ef["cy"] * CH - _esz / 2
-            _ii = len([i for i in inputs if i == "-i"])
-            inputs += ["-stream_loop", "-1", "-c:v", "libvpx-vp9",
-                       "-i", str(_clip)]
-            filters.append(
-                f"[{_ii}:v]fps={FPS},scale={_esz}:{_esz}:flags=bilinear,"
-                f"format=rgba,colorchannelmixer=aa={_ef['opacity']:.3f}"
-                f"[efek{idx}_{_ei}]")
-            _nxt = f"skyov{idx}_efek{_ei}"
-            filters.append(f"[{cur}][efek{idx}_{_ei}]overlay="
-                           f"x={_ex:.0f}:y={_ey:.0f}[{_nxt}]")
-            cur = _nxt
-            print(f"scene {sc.get('id', idx)} efek_cahaya {_ef['tipe']} "
-                  f"animasi periode={_ef['periode']:.1f}dtk "
-                  f"ukuran={_ef['ukuran']:.0f}px", flush=True)
-        # --- benda langit sprite padat DIAM (parallax 0): awan slide
-        #     melewati depannya, bulan/matahari tidak ikut geser ---
-        for _bi, _b in enumerate(_benda):
-            _bw0, _bh0 = img_size(self.resolve(_b["file"]))
-            _stem = Path(_b["file"]).stem
-            # ukuran = diameter badan; badan disc = 80% kanvas sprite
-            _disp_w = _b["ukuran"] if _stem == "stars_default_01" \
-                else _b["ukuran"] / 0.8
-            _bw = even(_disp_w / self.fmt_w * CW)
-            _bh = even(_bw * _bh0 / _bw0)
-            _drift = abs(bg["travel_out"]) * _b["parallax"]
-            _bx = _b["cx"] * CW - _bw / 2
-            _by = _b["cy"] * CH - _bh / 2
-            _ii = len([i for i in inputs if i == "-i"])
-            inputs += ["-i", str(self.resolve(_b["file"]))]
-            filters.append(
-                f"[{_ii}:v]scale={_bw}:{_bh}:flags=lanczos,"
-                f"loop=loop=-1:size=1:start=0,fps={FPS},format=rgba,"
-                + (f"{self._lighting_floor(sc['celestial_grade'])},"
-                   if sc.get("celestial_grade")
-                   else "eq=saturation=1.05:contrast=1.00,")
-                + f"colorchannelmixer=aa={_b['opacity']:.3f}"
-                f"[benda{idx}_{_bi}]")
-            _nxt = f"skyov{idx}_benda{_bi}"
-            filters.append(
-                f"[{cur}][benda{idx}_{_bi}]overlay="
-                f"x='({_bx:.1f}+{_drift:.1f}*{slide_e})':y={_by:.0f}:eval=frame"
-                f"[{_nxt}]")
-            cur = _nxt
-            print(f"scene {sc.get('id', idx)} benda_langit {_stem} "
-                  f"diam parallax={_b['parallax']} "
-                  f"ukuran={_b['ukuran']:.0f}px posisi=({_b['cx']:.2f},"
-                  f"{_b['cy']:.2f})", flush=True)
-        # --- awan sprite double lapis: gerak SLIDE horizontal saja ---
-        for _lname, _lang in _lang_layers:
-            lw, lh = img_size(self.resolve(_lang["file"]))
-            # skala: tinggi sprite = 1,5x frame (awan atas, bawah
-            # transparan), lebar ekstra = jarak slide horizontal
-            lscale = max(CH * 1.5 / lh, CW / lw)
-            LW, LH = even(lw * lscale), even(lh * lscale)
-            lex = max(0, LW - CW)
-            # arah slide dari dimensi: lebar = horizontal
-            ltravel = min(lex, abs(bg["travel_out"]) * float(_lang["parallax"])
-                          + 90 * self.ss * float(_lang["parallax"]))
-            lstart = (lex - ltravel) / 2.0
-            li = len([i for i in inputs if i == "-i"])
-            inputs += ["-i", str(self.resolve(_lang["file"]))]
-            filters.append(
-                f"[{li}:v]scale={LW}:{LH}:flags=lanczos,"
-                f"loop=loop=-1:size=1:start=0,fps={FPS},"
-                f"crop=w={CW}:h={CH}:x='({lstart:.1f}+{ltravel:.1f}*{slide_e})'"
-                f":y='{int(CH * 0.12)}',format=rgba,"  # awan dinaikkan sedikit
-                + (f"{self._lighting_floor(sc['sky_grade'])},"
-                   if sc.get("sky_grade") else "")
-                + f"colorchannelmixer=aa={float(_lang.get('opacity', 1.0)):.3f}"
-                + f"[langit{idx}_{_lname}]")
-            nxt = f"skyov{idx}_{_lname}"
-            filters.append(f"[{cur}][langit{idx}_{_lname}]overlay=0:0[{nxt}]")
-            cur = nxt
-            print(f"scene {sc.get('id', idx)} awan-{_lname} gerak=slide "
-                  f"{Path(_lang['file']).name} weather={_lang.get('weather')} "
-                  f"parallax={_lang['parallax']} "
-                  f"travel={ltravel / self.ss:.0f}px", flush=True)
-        # --- latar: cover canvas (+headroom zoom), crop-window pan kontinu ---
-        if sc.get("background"):
-            bg_path = self.resolve(sc["background"])
-            # Fase kontinu: p=0..1 memetakan range travel yang
-            # di-center di dalam excess latar. Frame selalu di dalam
-            # latar; posisi tidak reset di batas scene.
-            start_pos = (excess - travel) / 2.0
-            pos_expr = f"({start_pos:.1f}+{travel:.1f}*{slide_e})"
-            cx_expr = pos_expr if axis == "x" else f"{excess_x / 2:.1f}"
-            cy_expr = pos_expr if axis == "y" else f"{excess_y / 2:.1f}"
-            bg_idx = len([i for i in inputs if i == "-i"])
-            inputs += ["-i", str(bg_path)]
+        if getattr(self, "portrait", False):
+            # Portrait: latar utuh crop portrait slide kanan-kiri
+            # + terrain satu lapis parallax 0,5 di bawah sprite.
+            # Sky/langit landscape dilewati (crop latar sudah
+            # memuat langit aset wide).
+            travel_out = bg["travel_out"]
+            _layers = {}
             _grade, _sprite_grade = self.weather_grade(sc)
-            chain = (f"[{bg_idx}:v]scale={SW}:{SH}:flags=lanczos,"
-                     # tanpa grade weather: jangan digelapkan lagi
-                     # (lighting floor, Arthur 2026-12-25)
-                     f"{_grade or 'eq=brightness=0.00:saturation=1.05'},"
-                     f"loop=loop=-1:size=1:start=0,fps={FPS},"
-                     f"crop=w={win_w}:h={win_h}:x='{cx_expr}':y='{cy_expr}'")
-            if zoom_r > 1.005:
-                _fx = float(pan.get("focus_x", 0.5))
-                _fy = float(pan.get("focus_y", 0.5))
-                chain += (f",zoompan=z='1+{zoom_r - 1:.4f}*on/{max(1, int(dur * FPS))}'"
-                          f":x='iw*{_fx:.3f}-(iw/zoom/2)':y='ih*{_fy:.3f}-(ih/zoom/2)':d=1:s={CW}x{CH}:fps={FPS}")
-            chain += f",format=rgba[bg{idx}]"
-            filters.append(chain)
-            if cur and _lang_layers:
-                # sky-fade: bagian atas latar meluruh transparan agar
-                # sprite langit di belakangnya terlihat (awan 3D)
-                # sky_fade_px = px @1080p referensi -> skala ke canvas
-                _fade = float(_lang_layers[0][1].get("sky_fade_px", 700 if _benda else 380)) * CH / 1080.0
-                if _fade > 8:
-                    mask = self.sky_fade_mask(_fade)
-                    mi = len([i for i in inputs if i == "-i"])
-                    inputs += ["-i", str(mask)]
-                    filters.append(f"[{mi}:v]loop=loop=-1:size=1:start=0,"
-                                   f"fps={FPS},format=gray[bgmask{idx}]")
-                    filters.append(f"[bg{idx}][bgmask{idx}]alphamerge[bgf{idx}]")
-                    filters.append(f"[{cur}][bgf{idx}]overlay=0:0[bgov{idx}]")
-                    cur = f"bgov{idx}"
-                else:
+            _pos = f"({(excess - travel) / 2.0:.1f}+{travel:.1f}*{slide_e})"
+            _bgp = self.portrait_background(sc, scene_index)
+            _bi = len([i for i in inputs if i == "-i"])
+            inputs += ["-i", str(_bgp)]
+            filters.append(
+                f"[{_bi}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
+                f"{_grade or 'eq=brightness=0.00:saturation=1.05'},"
+                # exact=1: crop subpixel, slide 0,6px/frame tidak
+                # judder lompat integer (Arthur v4 smooth)
+                f"crop=w={CW}:h={CH}:x='{_pos}':y=0:exact=1,"
+                f"format=rgba[bg{idx}]")
+            cur = f"bg{idx}"
+            _terp = self.portrait_terrain(sc, scene_index)
+            if _terp is not None:
+                # terrain travel setengah latar searah, crop-window
+                # mulai di tengah excess-nya supaya cluster tepi
+                # masuk/keluar halus, tengah frame tetap bersih.
+                _ttravel = travel * 0.5
+                _tstart = (excess - _ttravel) / 2.0
+                _tpos = f"({_tstart:.1f}+{_ttravel:.1f}*{slide_e})"
+                _ti = len([i for i in inputs if i == "-i"])
+                inputs += ["-i", str(_terp)]
+                filters.append(
+                    f"[{_ti}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
+                    f"crop=w={CW}:h={CH}:x='{_tpos}':y=0:exact=1,"
+                    f"format=rgba"
+                    + (f",{_grade}" if _grade else "")
+                    + f"[ter{idx}_portrait]")
+                filters.append(f"[{cur}][ter{idx}_portrait]overlay=0:0"
+                               f"[ovt{idx}_portrait]")
+                cur = f"ovt{idx}_portrait"
+            print(f"scene {sc.get('id', idx)} portrait latar+terrain "
+                  f"utuh slide horizontal travel={travel / self.ss:.0f}px "
+                  f"terrain={travel * 0.5 / self.ss:.0f}px", flush=True)
+        else:
+            cur = None
+            # --- urutan lapis baru: langit sprite belakang -> depan ->
+            #     latar panjang -> terrain belakang -> sprite -> terrain
+            #     depan -> overlay weather (Arthur 2026-12-21) ---
+            _lang_layers = self.langit_layers(sc)
+            _benda = self.benda_langit_list(sc)
+            _efek = self.efek_cahaya_list(sc, _benda)
+            if _lang_layers or _benda or _efek or not sc.get("background"):
+                # alas gradasi weather di belakang sprite langit transparan
+                _meta = _lang_layers[0][1] if _lang_layers else {}
+                base_png = self.sky_base_png(_meta)
+                bi = len([i for i in inputs if i == "-i"])
+                inputs += ["-i", str(base_png)]
+                filters.append(f"[{bi}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
+                               f"format=rgba[skybase{idx}]")
+                cur = f"skybase{idx}"
+            # --- efek cahaya ANIMASI (glow/sinar/flicker berdenyut) di
+            #     belakang benda langit; cahaya bukan sprite statis ---
+            for _ei, _ef in enumerate(_efek):
+                _clip = self.efek_cahaya_clip(_ef)
+                _esz = even(_ef["ukuran"] / self.fmt_w * CW)
+                _ex = _ef["cx"] * CW - _esz / 2
+                _ey = _ef["cy"] * CH - _esz / 2
+                _ii = len([i for i in inputs if i == "-i"])
+                inputs += ["-stream_loop", "-1", "-c:v", "libvpx-vp9",
+                           "-i", str(_clip)]
+                filters.append(
+                    f"[{_ii}:v]fps={FPS},scale={_esz}:{_esz}:flags=bilinear,"
+                    f"format=rgba,colorchannelmixer=aa={_ef['opacity']:.3f}"
+                    f"[efek{idx}_{_ei}]")
+                _nxt = f"skyov{idx}_efek{_ei}"
+                filters.append(f"[{cur}][efek{idx}_{_ei}]overlay="
+                               f"x={_ex:.0f}:y={_ey:.0f}[{_nxt}]")
+                cur = _nxt
+                print(f"scene {sc.get('id', idx)} efek_cahaya {_ef['tipe']} "
+                      f"animasi periode={_ef['periode']:.1f}dtk "
+                      f"ukuran={_ef['ukuran']:.0f}px", flush=True)
+            # --- benda langit sprite padat DIAM (parallax 0): awan slide
+            #     melewati depannya, bulan/matahari tidak ikut geser ---
+            for _bi, _b in enumerate(_benda):
+                _bw0, _bh0 = img_size(self.resolve(_b["file"]))
+                _stem = Path(_b["file"]).stem
+                # ukuran = diameter badan; badan disc = 80% kanvas sprite
+                _disp_w = _b["ukuran"] if _stem == "stars_default_01" \
+                    else _b["ukuran"] / 0.8
+                _bw = even(_disp_w / self.fmt_w * CW)
+                _bh = even(_bw * _bh0 / _bw0)
+                _drift = abs(bg["travel_out"]) * _b["parallax"]
+                _bx = _b["cx"] * CW - _bw / 2
+                _by = _b["cy"] * CH - _bh / 2
+                _ii = len([i for i in inputs if i == "-i"])
+                inputs += ["-i", str(self.resolve(_b["file"]))]
+                filters.append(
+                    f"[{_ii}:v]scale={_bw}:{_bh}:flags=lanczos,"
+                    f"loop=loop=-1:size=1:start=0,fps={FPS},format=rgba,"
+                    + (f"{self._lighting_floor(sc['celestial_grade'])},"
+                       if sc.get("celestial_grade")
+                       else "eq=saturation=1.05:contrast=1.00,")
+                    + f"colorchannelmixer=aa={_b['opacity']:.3f}"
+                    f"[benda{idx}_{_bi}]")
+                _nxt = f"skyov{idx}_benda{_bi}"
+                filters.append(
+                    f"[{cur}][benda{idx}_{_bi}]overlay="
+                    f"x='({_bx:.1f}+{_drift:.1f}*{slide_e})':y={_by:.0f}:eval=frame"
+                    f"[{_nxt}]")
+                cur = _nxt
+                print(f"scene {sc.get('id', idx)} benda_langit {_stem} "
+                      f"diam parallax={_b['parallax']} "
+                      f"ukuran={_b['ukuran']:.0f}px posisi=({_b['cx']:.2f},"
+                      f"{_b['cy']:.2f})", flush=True)
+            # --- awan sprite double lapis: gerak SLIDE horizontal saja ---
+            for _lname, _lang in _lang_layers:
+                lw, lh = img_size(self.resolve(_lang["file"]))
+                # skala: tinggi sprite = 1,5x frame (awan atas, bawah
+                # transparan), lebar ekstra = jarak slide horizontal
+                lscale = max(CH * 1.5 / lh, CW / lw)
+                LW, LH = even(lw * lscale), even(lh * lscale)
+                lex = max(0, LW - CW)
+                # arah slide dari dimensi: lebar = horizontal
+                ltravel = min(lex, abs(bg["travel_out"]) * float(_lang["parallax"])
+                              + 90 * self.ss * float(_lang["parallax"]))
+                lstart = (lex - ltravel) / 2.0
+                li = len([i for i in inputs if i == "-i"])
+                inputs += ["-i", str(self.resolve(_lang["file"]))]
+                filters.append(
+                    f"[{li}:v]scale={LW}:{LH}:flags=lanczos,"
+                    f"loop=loop=-1:size=1:start=0,fps={FPS},"
+                    f"crop=w={CW}:h={CH}:x='({lstart:.1f}+{ltravel:.1f}*{slide_e})'"
+                    f":y='{int(CH * 0.12)}',format=rgba,"  # awan dinaikkan sedikit
+                    + (f"{self._lighting_floor(sc['sky_grade'])},"
+                       if sc.get("sky_grade") else "")
+                    + f"colorchannelmixer=aa={float(_lang.get('opacity', 1.0)):.3f}"
+                    + f"[langit{idx}_{_lname}]")
+                nxt = f"skyov{idx}_{_lname}"
+                filters.append(f"[{cur}][langit{idx}_{_lname}]overlay=0:0[{nxt}]")
+                cur = nxt
+                print(f"scene {sc.get('id', idx)} awan-{_lname} gerak=slide "
+                      f"{Path(_lang['file']).name} weather={_lang.get('weather')} "
+                      f"parallax={_lang['parallax']} "
+                      f"travel={ltravel / self.ss:.0f}px", flush=True)
+            # --- latar: cover canvas (+headroom zoom), crop-window pan kontinu ---
+            if sc.get("background"):
+                bg_path = self.resolve(sc["background"])
+                # Fase kontinu: p=0..1 memetakan range travel yang
+                # di-center di dalam excess latar. Frame selalu di dalam
+                # latar; posisi tidak reset di batas scene.
+                start_pos = (excess - travel) / 2.0
+                pos_expr = f"({start_pos:.1f}+{travel:.1f}*{slide_e})"
+                cx_expr = pos_expr if axis == "x" else f"{excess_x / 2:.1f}"
+                cy_expr = pos_expr if axis == "y" else f"{excess_y / 2:.1f}"
+                bg_idx = len([i for i in inputs if i == "-i"])
+                inputs += ["-i", str(bg_path)]
+                _grade, _sprite_grade = self.weather_grade(sc)
+                chain = (f"[{bg_idx}:v]scale={SW}:{SH}:flags=lanczos,"
+                         # tanpa grade weather: jangan digelapkan lagi
+                         # (lighting floor, Arthur 2026-12-25)
+                         f"{_grade or 'eq=brightness=0.00:saturation=1.05'},"
+                         f"loop=loop=-1:size=1:start=0,fps={FPS},"
+                         f"crop=w={win_w}:h={win_h}:x='{cx_expr}':y='{cy_expr}'")
+                if zoom_r > 1.005:
+                    _fx = float(pan.get("focus_x", 0.5))
+                    _fy = float(pan.get("focus_y", 0.5))
+                    chain += (f",zoompan=z='1+{zoom_r - 1:.4f}*on/{max(1, int(dur * FPS))}'"
+                              f":x='iw*{_fx:.3f}-(iw/zoom/2)':y='ih*{_fy:.3f}-(ih/zoom/2)':d=1:s={CW}x{CH}:fps={FPS}")
+                chain += f",format=rgba[bg{idx}]"
+                filters.append(chain)
+                if cur and _lang_layers:
+                    # sky-fade: bagian atas latar meluruh transparan agar
+                    # sprite langit di belakangnya terlihat (awan 3D)
+                    # sky_fade_px = px @1080p referensi -> skala ke canvas
+                    _fade = float(_lang_layers[0][1].get("sky_fade_px", 700 if _benda else 380)) * CH / 1080.0
+                    if _fade > 8:
+                        mask = self.sky_fade_mask(_fade)
+                        mi = len([i for i in inputs if i == "-i"])
+                        inputs += ["-i", str(mask)]
+                        filters.append(f"[{mi}:v]loop=loop=-1:size=1:start=0,"
+                                       f"fps={FPS},format=gray[bgmask{idx}]")
+                        filters.append(f"[bg{idx}][bgmask{idx}]alphamerge[bgf{idx}]")
+                        filters.append(f"[{cur}][bgf{idx}]overlay=0:0[bgov{idx}]")
+                        cur = f"bgov{idx}"
+                    else:
+                        filters.append(f"[{cur}][bg{idx}]overlay=0:0[bgov{idx}]")
+                        cur = f"bgov{idx}"
+                elif cur:  # latar di atas alas/langit
                     filters.append(f"[{cur}][bg{idx}]overlay=0:0[bgov{idx}]")
                     cur = f"bgov{idx}"
-            elif cur:  # latar di atas alas/langit
-                filters.append(f"[{cur}][bg{idx}]overlay=0:0[bgov{idx}]")
-                cur = f"bgov{idx}"
-            else:
-                cur = f"bg{idx}"
-        # --- kelanjutan alter/ilustrasi: leg pertama habis ->
-        #     crossfade halus ke latar alter/ilustrasi tepat di ujung
-        #     balik, slide lanjut berbalik arah kecepatan sama
-        #     (terrain + sprite tetap di atasnya; ilustrasi full
-        #     tanpa sprite tetap scene illustration tersendiri) ---
-        if _alt_path and cur and _t_switch is not None and _t_switch < hb + _scene_dur - 0.5:
-            _aw, _ah = img_size(self.resolve(_alt_path))
-            _as = max(CW * zoom_r / _aw, CH * zoom_r / _ah)
-            _aSW, _aSH = even(_aw * _as), even(_ah * _as)
-            _aex = max(0, (_aSW - win_w) if axis == "x" else (_aSH - win_h))
-            _atravel = min(travel, _aex) if _aex > 0 else travel
-            _astart = (_aex - _atravel) / 2.0
-            # Alt mengikuti trajectory pingpong yang sama persis
-            # (crossfade tepat di ujung balik leg pertama): kamera
-            # berbalik arah, scenery berganti, terrain/awan tetap
-            # sinkron parallax — tidak ada lompatan posisi.
-            _apos = f"({_astart:.1f}+{_atravel:.1f}*{slide_e})"
-            _acx = _apos if axis == "x" else f"{max(0, _aSW - win_w) / 2:.1f}"
-            _acy = _apos if axis == "y" else f"{max(0, _aSH - win_h) / 2:.1f}"
-            _ai = len([i for i in inputs if i == "-i"])
-            inputs += ["-i", str(self.resolve(_alt_path))]
-            _agrade, _ = self.weather_grade(sc)
-            filters.append(
-                f"[{_ai}:v]scale={_aSW}:{_aSH}:flags=lanczos,"
-                f"{_agrade or 'eq=brightness=0.00:saturation=1.05'},"
-                f"loop=loop=-1:size=1:start=0,fps={FPS},"
-                f"crop=w={win_w}:h={win_h}:x='{_acx}':y='{_acy}',"
-                f"format=rgba,fade=t=in:st={_t_switch:.3f}:d=1.5:alpha=1"
-                f"[bgalt{idx}]")
-            filters.append(f"[{cur}][bgalt{idx}]overlay=0:0:"
-                           f"enable='gte(t,{_t_switch:.3f})'[bgaltov{idx}]")
-            cur = f"bgaltov{idx}"
-        travel_out = bg["travel_out"]       # jarak geser latar dlm canvas px
-        # --- terrain parallax + drop shadow + CLAMP TEPI (di atas latar,
-        #     di bawah sprite): tepi potong terrain selalu di luar frame ---
-        def _terrain_overlay(lname, lay, cur):
-            nonlocal inputs, filters
-            # offset_y_px: geser terrain vertikal di frame, px @1080p
-            # referensi, positif = turun (Arthur 2026-12-22: Scene 4
-            # tanah terlalu tinggi, terrain diturunkan).
-            _off_y = float(lay.get("offset_y_px", 0) or 0) * CH / 1080.0
-            if lay.get("derived_from"):
-                # terrain1 turunan: strip kecil tepi atas/bawah frame,
-                # slide paling lambat, tidak menutupi sprite tengah
-                spath, sw_, sh_ = self.terrain1_derived_strip(lay)
-                excess = max(0, sw_ - CW)
-                tpar = float(lay.get("parallax", 0.18))
-                ttravel = min(excess, abs(bg["travel_out"]) * tpar
-                              + 18 * self.ss * tpar)
-                x0 = -(excess - ttravel) / 2.0
-                x1 = x0 - ttravel
-                ypos = (CH - sh_ if lay.get("edge", "bottom") == "bottom"
-                        else 0) + _off_y
-                ti = len([i for i in inputs if i == "-i"])
-                inputs += ["-i", str(spath)]
-                _tgrade, _ = self.weather_grade(sc)
-                filters.append(f"[{ti}:v]loop=loop=-1:size=1:start=0,"
-                               f"fps={FPS},format=rgba"
-                               + (f",{_tgrade}" if _tgrade else "")
-                               + f"[ter{idx}_{lname}]")
-                nxt = f"ovt{idx}_{lname}"
-                filters.append(f"[{cur}][ter{idx}_{lname}]overlay="
-                               f"x='({x0:.1f}+{x1-x0:.1f}*{slide_e})':y={ypos}"
-                               f":eval=frame[{nxt}]")
-                print(f"scene {sc.get('id', idx)} terrain1-turunan "
-                      f"dari {Path(lay['derived_from']).name} "
-                      f"edge={lay.get('edge','bottom')} "
-                      f"strip_h={sh_/CH:.1%} frame parallax={tpar} "
-                      f"travel={ttravel/self.ss:.0f}px (paling lambat)",
-                      flush=True)
-                return nxt
-            plan = self.terrain_plan(sc, dur, scene_index, layer=lay)
-            if not plan:
-                return cur
-            tx0, tx1 = plan.get("tx_range", plan["tx"])
-            ty0, ty1 = plan.get("ty_range", plan["ty"])
-            _off_x = float(lay.get("offset_x_px", 0) or 0) * CW / 1920.0
-            _tgrade, _ = self.weather_grade(sc)
-            nxt = f"ovt{idx}_{lname}"
-            if plan.get("animation") == "follow-background":
-                # Follow-background: crop virtual pola [terrain][mirror]
-                # bergerak s0+travel*slide_e, e persis fase slide latar.
-                # Overlay normal+mirror bergeser berlawanan crop dengan
-                # speed terrain (setengah latar), arah/reversal sama.
-                # Sumbu tegak lurus tetap di ty/tx aman rect asli,
-                # jadi potongan atas/bawah/samping tidak masuk frame.
-                _travel = plan["travel_x"] if axis == "x" else plan["travel_y"]
-                _s0 = float(plan["follow_offset"] or 0.0)
-                _s_expr = (f"({_s0:.1f}+{_travel:.1f}*{slide_e})"
-                           if abs(_travel) > 0.05 else f"{_s0:.1f}")
-                _length = plan["tw_full"] if axis == "x" else plan["th_full"]
-                _paths = [plan["path"], self.terrain_mirrored(plan)]
-                for _ci, _path in enumerate(_paths):
+                else:
+                    cur = f"bg{idx}"
+            # --- kelanjutan alter/ilustrasi: leg pertama habis ->
+            #     crossfade halus ke latar alter/ilustrasi tepat di ujung
+            #     balik, slide lanjut berbalik arah kecepatan sama
+            #     (terrain + sprite tetap di atasnya; ilustrasi full
+            #     tanpa sprite tetap scene illustration tersendiri) ---
+            if _alt_path and cur and _t_switch is not None and _t_switch < hb + _scene_dur - 0.5:
+                _aw, _ah = img_size(self.resolve(_alt_path))
+                _as = max(CW * zoom_r / _aw, CH * zoom_r / _ah)
+                _aSW, _aSH = even(_aw * _as), even(_ah * _as)
+                _aex = max(0, (_aSW - win_w) if axis == "x" else (_aSH - win_h))
+                _atravel = min(travel, _aex) if _aex > 0 else travel
+                _astart = (_aex - _atravel) / 2.0
+                # Alt mengikuti trajectory pingpong yang sama persis
+                # (crossfade tepat di ujung balik leg pertama): kamera
+                # berbalik arah, scenery berganti, terrain/awan tetap
+                # sinkron parallax — tidak ada lompatan posisi.
+                _apos = f"({_astart:.1f}+{_atravel:.1f}*{slide_e})"
+                _acx = _apos if axis == "x" else f"{max(0, _aSW - win_w) / 2:.1f}"
+                _acy = _apos if axis == "y" else f"{max(0, _aSH - win_h) / 2:.1f}"
+                _ai = len([i for i in inputs if i == "-i"])
+                inputs += ["-i", str(self.resolve(_alt_path))]
+                _agrade, _ = self.weather_grade(sc)
+                filters.append(
+                    f"[{_ai}:v]scale={_aSW}:{_aSH}:flags=lanczos,"
+                    f"{_agrade or 'eq=brightness=0.00:saturation=1.05'},"
+                    f"loop=loop=-1:size=1:start=0,fps={FPS},"
+                    f"crop=w={win_w}:h={win_h}:x='{_acx}':y='{_acy}',"
+                    f"format=rgba,fade=t=in:st={_t_switch:.3f}:d=1.5:alpha=1"
+                    f"[bgalt{idx}]")
+                filters.append(f"[{cur}][bgalt{idx}]overlay=0:0:"
+                               f"enable='gte(t,{_t_switch:.3f})'[bgaltov{idx}]")
+                cur = f"bgaltov{idx}"
+            travel_out = bg["travel_out"]       # jarak geser latar dlm canvas px
+            # --- terrain parallax + drop shadow + CLAMP TEPI (di atas latar,
+            #     di bawah sprite): tepi potong terrain selalu di luar frame ---
+            def _terrain_overlay(lname, lay, cur):
+                nonlocal inputs, filters
+                # offset_y_px: geser terrain vertikal di frame, px @1080p
+                # referensi, positif = turun (Arthur 2026-12-22: Scene 4
+                # tanah terlalu tinggi, terrain diturunkan).
+                _off_y = float(lay.get("offset_y_px", 0) or 0) * CH / 1080.0
+                if lay.get("derived_from"):
+                    # terrain1 turunan: strip kecil tepi atas/bawah frame,
+                    # slide paling lambat, tidak menutupi sprite tengah
+                    spath, sw_, sh_ = self.terrain1_derived_strip(lay)
+                    excess = max(0, sw_ - CW)
+                    tpar = float(lay.get("parallax", 0.18))
+                    ttravel = min(excess, abs(bg["travel_out"]) * tpar
+                                  + 18 * self.ss * tpar)
+                    x0 = -(excess - ttravel) / 2.0
+                    x1 = x0 - ttravel
+                    ypos = (CH - sh_ if lay.get("edge", "bottom") == "bottom"
+                            else 0) + _off_y
                     ti = len([i for i in inputs if i == "-i"])
-                    inputs += ["-i", str(_path)]
-                    _label = f"ter{idx}_{lname}f{_ci}"
-                    filters.append(
-                        f"[{ti}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
-                        f"format=rgba"
-                        + (f",{_tgrade}" if _tgrade else "")
-                        + f"[{_label}]")
-                    _base = _ci * _length
-                    if axis == "x":
-                        _x_expr = f"({_base:.1f}-{_s_expr}+{_off_x:.1f})"
-                        _y_expr = f"{-_off_y - ty0:.1f}"
-                        # ty0 crop aman: overlay y=-ty0+offset frame
-                        _y_expr = f"{_off_y - ty0:.1f}"
-                    else:
-                        _x_expr = f"{_off_x - tx0:.1f}"
-                        _y_expr = f"({_base:.1f}-{_s_expr}+{_off_y:.1f})"
-                    _next = nxt if _ci == len(_paths) - 1 else f"{nxt}f{_ci}"
-                    filters.append(
-                        f"[{cur}][{_label}]overlay=x='{_x_expr}':"
-                        f"y='{_y_expr}':eval=frame[{_next}]")
-                    cur = _next
-            else:
-                # slide-appear: perilaku sample sebelumnya, crop rect
-                # aset apa adanya mengikuti fase kontinu.
-                tx_expr = (f"({tx0:.1f}+{tx1 - tx0:.1f}*{slide_e})"
-                           if abs(tx1 - tx0) > 0.05 else f"{tx0:.1f}")
-                ty_expr = (f"({ty0:.1f}+{ty1 - ty0:.1f}*{slide_e})"
-                           if abs(ty1 - ty0) > 0.05 else f"{ty0:.1f}")
-                ti = len([i for i in inputs if i == "-i"])
-                inputs += ["-i", str(plan["path"])]
-                filters.append(f"[{ti}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
-                               f"crop=w={CW}:h={CH}:x='{tx_expr}':y='{ty_expr}'"
-                               + (f",format=rgba,{_tgrade}" if _tgrade else "")
-                               + f"[ter{idx}_{lname}]")
-                filters.append(f"[{cur}][ter{idx}_{lname}]"
-                               f"overlay={_off_x:.1f}:{_off_y:.1f}[{nxt}]")
-                cur = nxt
-            print(f"scene {sc.get('id', idx)} pan {direction} "
-                  f"travel={travel_out / self.ss:.0f}px terrain-{lname} "
-                  f"{Path(plan['ter']['file']).name} kelas={plan['cls']['kind']} "
-                  f"parallax={plan['parallax']} "
-                  f"travel_x={plan['travel_x'] / self.ss:.0f}px "
-                  f"travel_y={plan['travel_y'] / self.ss:.0f}px "
-                  f"terrain_w={plan['tw'] / self.ss:.0f}px "
-                  f"kecepatan-terrain={float(_phase.get('speed_ref', bg['slide_speed_ref'])) * ((plan['travel_x'] if axis == 'x' else plan['travel_y']) / max(1.0, bg['travel_out'])):.0f}px/dtk@1080p "
-                  f"animasi-terrain={plan.get('animation')} "
-                  f"follow-anchor={(plan.get('follow_offset') or 0) / self.ss:.0f}px "
-                  f"follow-alpha-min={(plan.get('follow_visible_min') or 0):.3f}"
-                  f"{' CLAMP' if plan['differs'] else ''}", flush=True)
-            return nxt
-        _layers = dict(self.terrain_layers(sc))
-        for _ln in sorted(k for k in _layers if k.startswith("belakang")):
-            # semua terrain existing = terrain2, di belakang sprite
-            cur = _terrain_overlay(_ln, _layers[_ln], cur)
+                    inputs += ["-i", str(spath)]
+                    _tgrade, _ = self.weather_grade(sc)
+                    filters.append(f"[{ti}:v]loop=loop=-1:size=1:start=0,"
+                                   f"fps={FPS},format=rgba"
+                                   + (f",{_tgrade}" if _tgrade else "")
+                                   + f"[ter{idx}_{lname}]")
+                    nxt = f"ovt{idx}_{lname}"
+                    filters.append(f"[{cur}][ter{idx}_{lname}]overlay="
+                                   f"x='({x0:.1f}+{x1-x0:.1f}*{slide_e})':y={ypos}"
+                                   f":eval=frame[{nxt}]")
+                    print(f"scene {sc.get('id', idx)} terrain1-turunan "
+                          f"dari {Path(lay['derived_from']).name} "
+                          f"edge={lay.get('edge','bottom')} "
+                          f"strip_h={sh_/CH:.1%} frame parallax={tpar} "
+                          f"travel={ttravel/self.ss:.0f}px (paling lambat)",
+                          flush=True)
+                    return nxt
+                plan = self.terrain_plan(sc, dur, scene_index, layer=lay)
+                if not plan:
+                    return cur
+                tx0, tx1 = plan.get("tx_range", plan["tx"])
+                ty0, ty1 = plan.get("ty_range", plan["ty"])
+                _off_x = float(lay.get("offset_x_px", 0) or 0) * CW / 1920.0
+                _tgrade, _ = self.weather_grade(sc)
+                nxt = f"ovt{idx}_{lname}"
+                if plan.get("animation") == "follow-background":
+                    # Follow-background: crop virtual pola [terrain][mirror]
+                    # bergerak s0+travel*slide_e, e persis fase slide latar.
+                    # Overlay normal+mirror bergeser berlawanan crop dengan
+                    # speed terrain (setengah latar), arah/reversal sama.
+                    # Sumbu tegak lurus tetap di ty/tx aman rect asli,
+                    # jadi potongan atas/bawah/samping tidak masuk frame.
+                    _travel = plan["travel_x"] if axis == "x" else plan["travel_y"]
+                    _s0 = float(plan["follow_offset"] or 0.0)
+                    _s_expr = (f"({_s0:.1f}+{_travel:.1f}*{slide_e})"
+                               if abs(_travel) > 0.05 else f"{_s0:.1f}")
+                    _length = plan["tw_full"] if axis == "x" else plan["th_full"]
+                    _paths = [plan["path"], self.terrain_mirrored(plan)]
+                    for _ci, _path in enumerate(_paths):
+                        ti = len([i for i in inputs if i == "-i"])
+                        inputs += ["-i", str(_path)]
+                        _label = f"ter{idx}_{lname}f{_ci}"
+                        filters.append(
+                            f"[{ti}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
+                            f"format=rgba"
+                            + (f",{_tgrade}" if _tgrade else "")
+                            + f"[{_label}]")
+                        _base = _ci * _length
+                        if axis == "x":
+                            _x_expr = f"({_base:.1f}-{_s_expr}+{_off_x:.1f})"
+                            _y_expr = f"{-_off_y - ty0:.1f}"
+                            # ty0 crop aman: overlay y=-ty0+offset frame
+                            _y_expr = f"{_off_y - ty0:.1f}"
+                        else:
+                            _x_expr = f"{_off_x - tx0:.1f}"
+                            _y_expr = f"({_base:.1f}-{_s_expr}+{_off_y:.1f})"
+                        _next = nxt if _ci == len(_paths) - 1 else f"{nxt}f{_ci}"
+                        filters.append(
+                            f"[{cur}][{_label}]overlay=x='{_x_expr}':"
+                            f"y='{_y_expr}':eval=frame[{_next}]")
+                        cur = _next
+                else:
+                    # slide-appear: perilaku sample sebelumnya, crop rect
+                    # aset apa adanya mengikuti fase kontinu.
+                    tx_expr = (f"({tx0:.1f}+{tx1 - tx0:.1f}*{slide_e})"
+                               if abs(tx1 - tx0) > 0.05 else f"{tx0:.1f}")
+                    ty_expr = (f"({ty0:.1f}+{ty1 - ty0:.1f}*{slide_e})"
+                               if abs(ty1 - ty0) > 0.05 else f"{ty0:.1f}")
+                    ti = len([i for i in inputs if i == "-i"])
+                    inputs += ["-i", str(plan["path"])]
+                    filters.append(f"[{ti}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
+                                   f"crop=w={CW}:h={CH}:x='{tx_expr}':y='{ty_expr}'"
+                                   + (f",format=rgba,{_tgrade}" if _tgrade else "")
+                                   + f"[ter{idx}_{lname}]")
+                    filters.append(f"[{cur}][ter{idx}_{lname}]"
+                                   f"overlay={_off_x:.1f}:{_off_y:.1f}[{nxt}]")
+                    cur = nxt
+                print(f"scene {sc.get('id', idx)} pan {direction} "
+                      f"travel={travel_out / self.ss:.0f}px terrain-{lname} "
+                      f"{Path(plan['ter']['file']).name} kelas={plan['cls']['kind']} "
+                      f"parallax={plan['parallax']} "
+                      f"travel_x={plan['travel_x'] / self.ss:.0f}px "
+                      f"travel_y={plan['travel_y'] / self.ss:.0f}px "
+                      f"terrain_w={plan['tw'] / self.ss:.0f}px "
+                      f"kecepatan-terrain={float(_phase.get('speed_ref', bg['slide_speed_ref'])) * ((plan['travel_x'] if axis == 'x' else plan['travel_y']) / max(1.0, bg['travel_out'])):.0f}px/dtk@1080p "
+                      f"animasi-terrain={plan.get('animation')} "
+                      f"follow-anchor={(plan.get('follow_offset') or 0) / self.ss:.0f}px "
+                      f"follow-alpha-min={(plan.get('follow_visible_min') or 0):.3f}"
+                      f"{' CLAMP' if plan['differs'] else ''}", flush=True)
+                return nxt
+            _layers = dict(self.terrain_layers(sc))
+            for _ln in sorted(k for k in _layers if k.startswith("belakang")):
+                # semua terrain existing = terrain2, di belakang sprite
+                cur = _terrain_overlay(_ln, _layers[_ln], cur)
         # --- sprite di atas terrain, center dinamis glide ---
         # Animasi muncul slow (Arthur 2026-12-24): sprite BARU masuk
         # scene fade smootherstep + scale 0,88->1 + glide dari kanan/
@@ -4291,8 +5523,12 @@ class Renderer:
             elif _any_active:
                 grade += ",eq=brightness=-0.04:saturation=0.92"
             _pos = char.get("position") or {}
-            _cy = (float(_pos["y"]) * CH if _pos.get("y") is not None
-                   else CH / 2.0)
+            if getattr(self, "portrait", False) and char.get("cy") is not None:
+                # diagonal portrait: cy slot layout (px @1920)
+                _cy = float(char["cy"]) / float(self.fmt_h) * CH
+            else:
+                _cy = (float(_pos["y"]) * CH if _pos.get("y") is not None
+                       else CH / 2.0)
             # Drift sprite mengikuti perpindahan BERSIH kamera
             # (progress akhir-awal x travel), dibatasi maks 96px
             # @1080p — travel leg penuh 3840px tidak lagi menyeret
@@ -4302,7 +5538,8 @@ class Renderer:
             _drift_cap = 96.0 * self.scale
             _drift = float(char.get(
                 "drift_px",
-                -_net * abs(travel_out) / self.ss * 0.16))
+                0.0 if getattr(self, "portrait", False)
+                else -_net * abs(travel_out) / self.ss * 0.16))
             _drift = min(max(_drift, -_drift_cap), _drift_cap)
             cx1 = (char.get("cx", self.fmt_w / 2) + _drift / 2) / self.fmt_w * CW
             cx0 = (char.get("cx_prev", char.get("cx", self.fmt_w / 2))
@@ -4316,7 +5553,9 @@ class Renderer:
                                     if (char.get("vfx") or
                                         sprite_vfx_default(char)) == "smoke"
                                     else 0.0))
-            _marg = SPRITE_LAYOUT_MARGIN / 1920.0 * CW
+            _marg = ((PORTRAIT_MARGIN / PORTRAIT_FMT_W)
+                     if getattr(self, "portrait", False)
+                     else SPRITE_LAYOUT_MARGIN / 1920.0) * CW
             _lo, _hi = _marg + _eff_w / 2.0, CW - _marg - _eff_w / 2.0
             if _hi < _lo:
                 raise SystemExit(
@@ -4349,7 +5588,13 @@ class Renderer:
             else:
                 enter_delay = 0.0
             enter_t = hb + enter_delay
-            dur_e = self.sprite_anim_dur.get(char.get("size", "medium"), 3.2)
+            if getattr(self, "portrait", False):
+                # Portrait v4: glide tengah->posisi 1,2-1,8 dtk,
+                # bukan animasi slow 3,2 dtk landscape.
+                dur_e = portrait_enter_dur(char.get("size", "medium"))
+            else:
+                dur_e = self.sprite_anim_dur.get(
+                    char.get("size", "medium"), 3.2)
             dur_e = min(dur_e, max(0.8, scene_dur * 0.6))
             if id(char) in _switch_ids:
                 # Ganti wujud tokoh sama: crossfade pendek saja,
@@ -4380,14 +5625,22 @@ class Renderer:
             dy_from = 10 * CH / 480.0
             # bawah sprite saat glide tidak boleh lewat margin bawah
             dy_from = min(dy_from, max(0.0, CH - _marg_y
-                                       - (CH / 2.0 + sp_h / 2.0)))
+                                       - (_cy + sp_h / 2.0)))
             def _cx_expr(t0, dur, reverse=False):
+                if getattr(self, "portrait", False):
+                    # v4: keluar dari tengah frame -> posisi akhir
+                    return portrait_glide_exprs(
+                        cx1, _cy, CW, CH, t0, dur, reverse)[0]
                 u = f"clip((t-{t0:.3f})/{dur:.3f},0,1)"
                 _se = smoother_expr(u)
                 if reverse:
                     return f"({cx1:.0f}+{dx_from:.0f}*{_se})"
                 return f"({cx1 + dx_from:.0f}-{dx_from:.0f}*{_se})"
             def _y_expr(t0, dur, base_h, reverse=False):
+                if getattr(self, "portrait", False):
+                    _cy_e = portrait_glide_exprs(
+                        cx1, _cy, CW, CH, t0, dur, reverse)[1]
+                    return f"({_cy_e}-h/2)"
                 u = f"clip((t-{t0:.3f})/{dur:.3f},0,1)"
                 _se = smoother_expr(u)
                 if reverse:
@@ -4485,16 +5738,46 @@ class Renderer:
                 _se = smoother_expr(u)
                 _fade_out = (f",fade=t=out:st={exit_start:.3f}"
                              f":d={dur_x:.3f}:alpha=1" if exit_anim else "")
-                filters.append(
-                    f"[{si}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
-                    f"format=rgba{grade},"
-                    f"fade=t=in:st={enter_t:.3f}:d={dur_e:.3f}:alpha=1"
-                    f"{_fade_out},"
-                    f"scale=w='max(2,iw*(0.88+0.12*{_se}))':"
-                    f"h='max(2,ih*(0.88+0.12*{_se}))':eval=frame"
-                    f"[sp{idx}_{ci}]")
-                cx = _cx_expr(enter_t, dur_e)
-                y = _y_expr(enter_t, dur_e, sp_h)
+                if getattr(self, "portrait", False):
+                    # v4 smooth: scale 0,92->1 lanczos ukuran genap
+                    # (tidak shimmer pembulatan), geser subpixel
+                    # pad/crop exact, overlay di floor(posisi).
+                    # Fade durasi = durasi glide persis (sinkron).
+                    _cx_e, _cy_e = portrait_glide_exprs(
+                        cx1, _cy, CW, CH, enter_t, dur_e)
+                    if exit_anim:  # keluar glide balik ke tengah
+                        _cx_o, _cy_o = portrait_glide_exprs(
+                            cx1, _cy, CW, CH, exit_start, dur_x,
+                            reverse=True)
+                        _cx_e = (f"if(lt(t,{exit_start:.3f}),"
+                                 f"{_cx_e},{_cx_o})")
+                        _cy_e = (f"if(lt(t,{exit_start:.3f}),"
+                                 f"{_cy_e},{_cy_o})")
+                    filters.append(
+                        f"[{si}:v]loop=loop=-1:size=1:start=0,"
+                        f"fps={FPS},format=rgba{grade},"
+                        f"fade=t=in:st={enter_t:.3f}:d={dur_e:.3f}"
+                        f":alpha=1{_fade_out},"
+                        f"scale=w='max(2,trunc(iw*(0.92+0.08*{_se})"
+                        f"/2)*2)':h='max(2,trunc(ih*(0.92+0.08*"
+                        f"{_se})/2)*2)':eval=frame:flags=lanczos,"
+                        f"{subpixel_shift_chain(_cx_e, _cy_e)}"
+                        f"[sp{idx}_{ci}]")
+                    cx = _cx_e
+                    y = f"floor({_cy_e}-h/2)"
+                    _ov_x = f"floor({cx}-w/2)"
+                else:
+                    filters.append(
+                        f"[{si}:v]loop=loop=-1:size=1:start=0,fps={FPS},"
+                        f"format=rgba{grade},"
+                        f"fade=t=in:st={enter_t:.3f}:d={dur_e:.3f}:alpha=1"
+                        f"{_fade_out},"
+                        f"scale=w='max(2,iw*(0.88+0.12*{_se}))':"
+                        f"h='max(2,ih*(0.88+0.12*{_se}))':eval=frame"
+                        f"[sp{idx}_{ci}]")
+                    cx = _cx_expr(enter_t, dur_e)
+                    y = _y_expr(enter_t, dur_e, sp_h)
+                    _ov_x = f"{cx}-w/2"
                 print(f"scene {sc.get('id', idx)} sprite "
                       f"{Path(char['file']).name} muncul bertahap "
                       f"t={enter_delay:.1f}dtk {dur_e:.1f}dtk fade+glide"
@@ -4519,17 +5802,36 @@ class Renderer:
                     if char.get("fade_out", True) and exit_ < dur - 0.05:
                         fade += (f",fade=t=out:st={max(0.0, exit_ - 0.5):.2f}"
                                  f":d=1:alpha=1")
-                filters.append(f"[{si}:v]loop=loop=-1:size=1:start=0,"
-                               f"fps={FPS},format=rgba{grade}{fade}"
-                               f"[sp{idx}_{ci}]")
-                if abs(cx0 - cx1) < 1:
-                    cx = f"{cx1:.0f}"
+                if getattr(self, "portrait", False):
+                    # berlanjut portrait: glide posisi float +
+                    # subpixel, tidak lompat integer (v4 smooth)
+                    if abs(cx0 - cx1) < 1:
+                        cx = f"{cx1:.2f}"
+                    else:
+                        u = f"clip((t-{hb - 0.675:.3f})/1.35,0,1)"
+                        cx = (f"({cx0:.2f}+({cx1 - cx0:.2f})*"
+                              f"{smoother_expr(u)})")
+                    _cy_e = f"{_cy:.2f}"
+                    filters.append(
+                        f"[{si}:v]loop=loop=-1:size=1:start=0,"
+                        f"fps={FPS},format=rgba{grade}{fade},"
+                        f"{subpixel_shift_chain(cx, _cy_e)}"
+                        f"[sp{idx}_{ci}]")
+                    y = f"floor({_cy_e}-h/2)"
+                    _ov_x = f"floor({cx}-w/2)"
                 else:
-                    u = f"clip((t-{hb - 0.675:.3f})/1.35,0,1)"
-                    cx = f"({cx0:.0f}+({cx1 - cx0:.0f})*{smoother_expr(u)})"
-                y = f"{_cy:.0f}-h/2"
+                    filters.append(f"[{si}:v]loop=loop=-1:size=1:start=0,"
+                                   f"fps={FPS},format=rgba{grade}{fade}"
+                                   f"[sp{idx}_{ci}]")
+                    if abs(cx0 - cx1) < 1:
+                        cx = f"{cx1:.0f}"
+                    else:
+                        u = f"clip((t-{hb - 0.675:.3f})/1.35,0,1)"
+                        cx = f"({cx0:.0f}+({cx1 - cx0:.0f})*{smoother_expr(u)})"
+                    y = f"{_cy:.0f}-h/2"
+                    _ov_x = f"{cx}-w/2"
             nxt = f"ovs{idx}_{ci}"
-            filters.append(f"[{cur}][sp{idx}_{ci}]overlay=x='{cx}-w/2':"
+            filters.append(f"[{cur}][sp{idx}_{ci}]overlay=x='{_ov_x}':"
                            f"y='{y}':eval=frame[{nxt}]")
             cur = nxt
         for _ln in sorted(k for k in _layers if k.startswith("depan")):
@@ -4555,7 +5857,7 @@ class Renderer:
                 inputs += ["-ss", f"{off:.2f}", "-stream_loop", "-1",
                            "-c:v", "libvpx-vp9", "-i", str(src)]
                 filters.append(f"[{oi_idx}:v]fps={FPS},scale={self.W}:{self.H}:flags=lanczos,"
-                               f"format=rgba,colorchannelmixer=aa={op * alpha_gain:.3f}[amb{idx}_{oi}]")
+                               f"format=rgba,colorchannelmixer=aa={min(1.0, op * alpha_gain):.3f}[amb{idx}_{oi}]")
             else:   # mp4 luma lama: screen blend luma saja
                 inputs += ["-ss", f"{off:.2f}", "-stream_loop", "-1", "-i", str(src)]
                 filters.append(f"[{oi_idx}:v]fps={FPS},scale={self.W}:{self.H}:flags=bilinear,"
@@ -4590,6 +5892,119 @@ class Renderer:
         return f"sc{idx}", dur
 
     # ---------- segmen ----------
+    def _valid_subsegs(self, subdir, seg_dur, env):
+        """Subsegmen kontigu valid dari awal; potong (hapus) ekor rusak.
+
+        Valid: durasi cocok ukuran subseg/legacy (+-0,6dtk), atau
+        subsegmen terakhir yang menutup seg_dur. File parsial hasil
+        proses terbunuh (durasi pendek / probe 0) dibuang beserta
+        sesudahnya, resume mulai dari offset valid terakhir.
+        """
+        sizes = [env["subseg"]] + list(env["legacy"])
+        valid, offset = [], 0.0
+        i = 0
+        while True:
+            f = subdir / f"sub{i:03d}.mp4"
+            if not f.exists():
+                break
+            d = probe_dur(f)
+            remain = seg_dur - offset
+            ok = d > 0.4 and (
+                any(abs(d - sz) < 0.6 for sz in sizes)
+                or (d <= max(sizes) + 0.6 and abs(d - remain) < 0.6))
+            if not ok:
+                print(f"subsegmen {f.name} tidak valid dur={d:.2f} "
+                      f"(offset {offset:.2f}/{seg_dur:.2f}), dibuang "
+                      f"untuk resume", flush=True)
+                for g in sorted(subdir.glob("sub*.mp4")):
+                    if int(g.stem[3:]) >= i:
+                        g.unlink()
+                break
+            valid.append(f); offset += d; i += 1
+            if offset >= seg_dur - 0.05:
+                break
+        return valid, offset
+
+    def _render_segment_subseg(self, gi, inputs, filters, cur,
+                               seg_dur, out, script, h, env):
+        sub = env["subseg"]
+        subdir = out.parent / f"seg{gi:03d}.sub"
+        subdir.mkdir(parents=True, exist_ok=True)
+        hashf = subdir / "hash.json"
+        stored = {}
+        if hashf.exists():
+            try:
+                stored = json.loads(hashf.read_text())
+            except Exception:
+                stored = {}
+        if stored.get("hash") != h:
+            for g in subdir.glob("sub*.mp4"):
+                g.unlink()
+            hashf.write_text(json.dumps(
+                {"hash": h, "seg_dur": seg_dur, "env": env}))
+        valid, offset = self._valid_subsegs(subdir, seg_dur, env)
+        if valid:
+            print(f"segmen {gi + 1}/{len(self.seg_groups)} resume "
+                  f"subsegmen: {len(valid)} valid, offset "
+                  f"{offset:.2f}/{seg_dur:.2f}dtk", flush=True)
+        if offset < seg_dur - 0.05:
+            # trim sesudah rantai xfade: ekspresi waktu scene tetap
+            # persis jalur lama; prefix ter-filter ulang saat resume
+            # tapi tidak di-encode ulang, checkpoint tetap dipakai.
+            f2 = list(filters) + [
+                f"[{cur}]trim=start={offset:.3f},"
+                f"setpts=PTS-STARTPTS[vsubout]"]
+            script.write_text(";\n".join(f2))
+            remain = seg_dur - offset
+            _cb = None
+            if getattr(self, "progress", None) is not None:
+                def _cb(frac, _gi=gi, _off=offset, _rem=remain):
+                    self.progress.update(
+                        _gi, (_off + frac * _rem) / seg_dur,
+                        f"segmen {_gi + 1}/{len(self.seg_groups)} "
+                        f"subsegmen render")
+            run(["ffmpeg", "-y", "-v", "error",
+                 *filter_threads(), *inputs,
+                 fc_opt(), str(script), "-map", "[vsubout]",
+                 "-t", f"{remain:.3f}", "-an", "-c:v", "libx264",
+                 "-preset", self.seg_preset, "-crf", self.seg_crf,
+                 "-pix_fmt", "yuv420p", "-r", str(FPS),
+                 "-g", str(max(1, round(sub * FPS))),
+                 "-keyint_min", str(max(1, round(sub * FPS))),
+                 "-sc_threshold", "0",
+                 "-force_key_frames", f"expr:gte(t,n_forced*{sub})",
+                 "-f", "segment", "-segment_time", str(sub),
+                 "-segment_start_number", str(len(valid)),
+                 "-reset_timestamps", "1",
+                 str(subdir / "sub%03d.mp4")],
+                f"segmen {gi + 1}/{len(self.seg_groups)} subsegmen",
+                total_s=remain, progress_cb=_cb)
+            valid, offset = self._valid_subsegs(subdir, seg_dur, env)
+        if abs(offset - seg_dur) > 0.6 or not valid:
+            raise SystemExit(
+                f"subsegmen segmen {gi + 1} total {offset:.2f}dtk "
+                f"!= seg_dur {seg_dur:.2f}dtk, tidak digabung")
+        lst = subdir / "concat.txt"
+        lst.write_text("".join(f"file '{f.resolve()}'\n" for f in valid))
+        tmp = out.with_suffix(".tmp.mp4")
+        run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+             "-i", str(lst), "-c", "copy", str(tmp)],
+            f"gabung subsegmen segmen {gi + 1}")
+        d = probe_dur(tmp)
+        if abs(d - seg_dur) > 0.6:
+            tmp.unlink(missing_ok=True)
+            raise SystemExit(
+                f"gabungan subsegmen segmen {gi + 1} durasi {d:.2f} "
+                f"!= {seg_dur:.2f}")
+        tmp.replace(out)
+        # PRESERVE: checkpoint subsegmen valid dipertahankan (tidak
+        # dihapus), minimal env["preserve"] terakhir; di sini semua
+        # dipertahankan demi resume/audit.
+        print(f"segmen {gi + 1}/{len(self.seg_groups)} subsegmen "
+              f"{len(valid)}x~{sub:g}dtk digabung dur={d:.2f}dtk, "
+              f"checkpoint dipertahankan di {subdir.name} "
+              f"(preserve={env['preserve']})", flush=True)
+
     def render_segment(self, gi, group, scene_offset):
         first = group[0] is self.scenes[0]
         last = group[-1] is self.scenes[-1]
@@ -4602,6 +6017,16 @@ class Renderer:
         out = self.work / "segments" / f"seg{gi:03d}.mp4"
         meta = out.with_suffix(".json")
         stamps = []
+        # Sidik jari isi aset: verifikasi checkpoint tidak hanya
+        # size+mtime (detik), tapi juga isi 8KB awal/akhir file.
+        # Aset di-ekspor ulang dengan ukuran sama dalam sedetik yang
+        # sama TIDAK boleh memakai checkpoint basi.
+        fingerprints = {}
+
+        def _stamp_asset(path):
+            ap = self.resolve(path)
+            stamps.append(self._asset_stamp(ap))
+            fingerprints[str(ap)] = content_fingerprint(ap)
         for sc in group:
             for p in [sc.get("background"), sc.get("background_alt"),
                       sc.get("illustration_alt")] + \
@@ -4609,18 +6034,22 @@ class Renderer:
                     [b["file"] for b in self.benda_langit_list(sc)] + \
                     [lay["file"] for _n, lay in self.terrain_layers(sc)]:
                 if p:
-                    stamps.append(self._asset_stamp(self.resolve(p)))
+                    _stamp_asset(p)
             for c in sc.get("characters", []):
-                stamps.append(self._asset_stamp(self.resolve(c["file"])))
+                _stamp_asset(c["file"])
             for ov in sc.get("overlays", []):
                 if isinstance(ov, dict) and ov.get("file"):
-                    stamps.append(self._asset_stamp(self.resolve(ov["file"])))
+                    _stamp_asset(ov["file"])
         # Signature clamp terrain: hanya scene yang geometri terrain-nya
         # BERUBAH oleh clamp tepi (2026-12-21) yang menginvalidasi
         # checkpoint lama; scene yang geometrinya sama persis tetap skip.
         clamp_sig = []
         for i, sc in enumerate(group):
-            if sc.get("terrain"):
+            # Portrait: terrain satu lapis crop portrait slide
+            # horizontal di scene_filter, geometri clamp terrain
+            # landscape tidak berlaku (auditnya menolak frame
+            # portrait) — jangan panggil terrain_plan.
+            if sc.get("terrain") and not getattr(self, "portrait", False):
                 hb = self.trans_side(sc) if not (first and i == 0) else 0.0
                 if i < len(group) - 1:
                     ha = self.trans_side(group[i + 1])
@@ -4648,18 +6077,32 @@ class Renderer:
                    self.sprite_stagger, self.lighting]
         if clamp_sig:      # segmen tak terdampak: hash lama tetap berlaku
             payload.append(clamp_sig)
+        if getattr(self, "portrait", False):
+            # slide portrait horizontal v3 + sprite masuk dari
+            # tengah smooth v4: checkpoint lama tidak terpakai.
+            payload.append(["portrait-enter-center-v4",
+                            self._portrait_travel(),
+                            PORTRAIT_ENTER_DUR])
+        _lenv = lotm_env()
+        if any(_lenv.values()):
+            payload.append({"lotm_env": _lenv})
         h = hashlib.sha256(json.dumps(
             payload, sort_keys=True, default=str).encode()).hexdigest()
         if out.exists() and meta.exists():
             try:
                 m = json.loads(meta.read_text())
-                if m["hash"] == h and abs(probe_dur(out) - seg_dur) < 0.6:
+                fresh = checkpoint_fresh(m, fingerprints)
+                if (m["hash"] == h and fresh
+                        and abs(probe_dur(out) - seg_dur) < 0.6):
                     print(f"segmen {gi + 1}/{len(self.seg_groups)} checkpoint skip", flush=True)
                     _pr = getattr(self, "progress", None)
                     if _pr is not None:
                         _pr.update(gi, 1.0,
                                    f"segmen {gi + 1}/{len(self.seg_groups)} checkpoint")
                     return out, seg_dur
+                if m.get("hash") == h and not fresh:
+                    print(f"segmen {gi + 1}/{len(self.seg_groups)} checkpoint "
+                          "BASI (isi aset berubah) -> render ulang", flush=True)
             except Exception:
                 pass
         inputs, filters, labels = [], [], []
@@ -4685,19 +6128,29 @@ class Renderer:
         # Transisi scene/context: crossfade biasa di rantai xfade di
         # atas. Tidak ada overlay asap/fog-wipe yang menyapu frame.
         script = self.work / f"filter_seg{gi:03d}.txt"
-        script.write_text(";\n".join(filters))
         t0 = time.time()
-        run(["ffmpeg", "-y", "-v", "error", "-filter_complex_threads", "4", *inputs,
-             fc_opt(), str(script), "-map", f"[{cur}]",
-             "-t", f"{seg_dur:.3f}", "-an", "-c:v", "libx264",
-             "-preset", self.seg_preset, "-crf", self.seg_crf,
-             "-pix_fmt", "yuv420p", "-r", str(FPS), str(out)],
-            f"segmen {gi + 1}/{len(self.seg_groups)}", total_s=seg_dur,
-            progress_cb=(lambda frac, _gi=gi: self.progress.update(
-                _gi, frac,
-                f"segmen {_gi + 1}/{len(self.seg_groups)} render"))
-            if getattr(self, "progress", None) is not None else None)
-        meta.write_text(json.dumps({"hash": h, "duration": seg_dur}))
+        if _lenv["subseg"]:
+            with Phase("render segmen"):
+                self._render_segment_subseg(
+                    gi, inputs, filters, cur, seg_dur, out, script, h,
+                    _lenv)
+        else:
+            script.write_text(";\n".join(filters))
+            with Phase("render segmen"):
+                run(["ffmpeg", "-y", "-v", "error", *filter_threads(),
+                     *inputs, fc_opt(), str(script), "-map", f"[{cur}]",
+                     "-t", f"{seg_dur:.3f}", "-an", "-c:v", "libx264",
+                     "-preset", self.seg_preset, "-crf", self.seg_crf,
+                     "-pix_fmt", "yuv420p", "-r", str(FPS), str(out)],
+                    f"segmen {gi + 1}/{len(self.seg_groups)}",
+                    total_s=seg_dur,
+                    progress_cb=(lambda frac, _gi=gi: self.progress.update(
+                        _gi, frac,
+                        f"segmen {_gi + 1}/{len(self.seg_groups)} render"))
+                    if getattr(self, "progress", None) is not None
+                    else None)
+        _atomic_write_text(meta, json.dumps(
+            {"hash": h, "duration": seg_dur, "content": fingerprints}))
         _pr = getattr(self, "progress", None)
         if _pr is not None:
             _pr.update(gi, 1.0,
@@ -4759,7 +6212,7 @@ class Renderer:
         bukan loudnorm dynamic) + safety limiter lookahead."""
         if layers not in ("full", "narrator", "bgm-sfx"):
             raise SystemExit(f"layers audio tidak dikenal: {layers}")
-        lang = str(language or self.language).lower()
+        lang = normalize_language(language or self.language)
         out = self.work / out_name
         cfg = self.sfx_cfg
         turns = self.turns
@@ -4798,29 +6251,87 @@ class Renderer:
         if music_path and not music_path.exists():
             print(f"PERINGATAN: musik tidak ada: {music.get('file')}", flush=True)
             music_path = None
+        # BGM dinamis per mood scene (Arthur 2026-12-31): hanya bila
+        # config bgm.enabled / --bgm-dynamic. Mati = jalur Rites
+        # tunggal lama persis. Scene tanpa mood = default Rites.
+        bgm_plan = None
+        bgm_crossfade = 2.5
+        if layers != "narrator":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import bgm as bgm_mod
+            _bcfg = bgm_mod.bgm_config(getattr(self, "cfg", {}) or {})
+            _bgm_on = (_bcfg.get("enabled", False)
+                       if getattr(self, "bgm_opt", None) is None
+                       else self.bgm_opt)
+            if _bgm_on:
+                bgm_crossfade = float(
+                    _bcfg.get("crossfade_seconds", 2.5))
+                _default_gain = float(music.get(
+                    "gain", cfg.get("music_volume", 0.4)))
+                bgm_plan = bgm_mod.plan_bgm_segments(
+                    getattr(self, "scenes", []) or [],
+                    getattr(self, "cfg", {}) or {}, self.duration,
+                    default_file=music.get("file"),
+                    default_volume=_default_gain)
+                for _seg in bgm_plan:
+                    _path = self.resolve(_seg["file"])
+                    if not _path or not _path.exists():
+                        raise SystemExit(
+                            "BGM dinamis: track mood "
+                            f"{_seg['mood']} tidak ada: {_seg['file']} "
+                            "(salin asset BGM ke project atau perbaiki "
+                            "config bgm.tracks)")
+                    _seg["file"] = str(_path)
+                print("BGM dinamis: "
+                      + bgm_mod.describe_plan(bgm_plan)
+                      + f" crossfade={bgm_crossfade:g}dtk",
+                      flush=True)
         oneshots, loop_ranges = (self._sfx_ranges()
                                  if layers != "narrator" else ([], []))
         sfx_files = sorted({c["file"] for c in oneshots}
                            | {fn for fn, *_ in loop_ranges})
+
+        def _audio_fp(path):
+            """Sidik jari media untuk checkpoint audio: size+mtime
+            (detik) PLUS isi 8KB awal/akhir. Tanpa sidik jari isi,
+            narasi/SFX/musik yang di-rekam ulang dengan ukuran sama
+            dalam sedetik yang sama akan memakai checkpoint basi
+            (audio lama tersalin ke output)."""
+            try:
+                return self._asset_stamp(path)
+            except OSError:
+                return f"{path}:missing"
+
         h = hashlib.sha256(json.dumps(
             [VERSION, layers, lang, round(self.duration, 3),
              [(t.get("n"), t["start"], t["end"], str(p),
-               self._asset_stamp(p)) for t, p in have],
+               _audio_fp(p)) for t, p in have],
              str(music_path),
-             self._asset_stamp(music_path) if music_path else None,
+             _audio_fp(music_path) if music_path else None,
              getattr(self, "sfx_cfg_path", None), cfg, oneshots,
              [(fn, a, b) for fn, a, b, _c in loop_ranges],
              self._music_cues(),
+             ([[seg["start"], seg["end"], seg["mood"], seg["file"],
+                seg["volume"], _audio_fp(Path(seg["file"]))]
+               for seg in bgm_plan] if bgm_plan is not None else None),
+             bgm_crossfade if bgm_plan is not None else None,
              hashlib.sha256(json.dumps(
                  self.cfg, sort_keys=True, default=str).encode()
              ).hexdigest(),
-             [self._asset_stamp(self.resolve(
+             [_audio_fp(self.resolve(
                  f"{self._asset_dir('sfx_dir', 'assets/sfx')}/{fn}"))
               for fn in sfx_files]], default=str).encode()).hexdigest()
         meta = self.work / (Path(out_name).stem + ".json")
-        if out.exists() and meta.exists() and json.loads(meta.read_text())["hash"] == h:
-            print("audio checkpoint skip", flush=True)
-            return out
+        # Checkpoint audio: meta mungkin rusak/terpotong (render
+        #|Matikan mendadak) -> JANGAN crash, render ulang saja.
+        if out.exists() and meta.exists():
+            try:
+                if json.loads(meta.read_text())["hash"] == h:
+                    print("audio checkpoint skip", flush=True)
+                    return out
+            except Exception:
+                print("PERINGATAN: meta audio rusak, render ulang audio",
+                      flush=True)
         # Silence WAJIB sama channel dengan file narasi. Concat
         # demuxer mengambil parameter stream dari file PERTAMA:
         # render full mulai dengan silence stereo sedangkan turn
@@ -4866,24 +6377,39 @@ class Renderer:
         # "blocksize > cap/decode_frame() failed"), durasi narasi
         # runtuh jauh sebelum scene akhir. Silence saja tidak cukup
         # karena scene tunggal mulai dengan turn pertama.
-        def _uniform_flac(src):
+        def _uniform_flac_key(src):
+            # Kunci cache WAJIB memuat sidik jari ISI, bukan cuma
+            # size+mtime (detik): narasi direkam ulang dengan durasi
+            # sama dalam sedetik yang sama akan memakai FLAC cache
+            # LAMA -> narator menyanyikan versi lama.
             key = hashlib.sha256(
-                f"{src}|{self._asset_stamp(src)}|{self.sample_rate}"
+                f"{src}|{self._asset_stamp(src)}|"
+                f"{content_fingerprint(src)}|{self.sample_rate}"
                 .encode()).hexdigest()[:24]
-            outp = self.work / "cache" / f"narr_uniform_{key}.flac"
-            if not outp.exists():
-                outp.parent.mkdir(parents=True, exist_ok=True)
-                run(["ffmpeg", "-y", "-v", "error", "-i", str(src),
-                     "-ar", str(self.sample_rate), "-ac", "1",
-                     "-c:a", "flac", "-frame_size", "4096", str(outp)])
-            return outp
-        have = [(t, _uniform_flac(p)) for t, p in have]
+            return self.work / "cache" / f"narr_uniform_{key}.flac"
+
+        _flac_jobs = [(p, _uniform_flac_key(p)) for _t, p in have]
+        with Phase("audio: normalisasi FLAC narasi"):
+            uniform_flac_batch(_flac_jobs, sample_rate=self.sample_rate)
+        have = [(t, _uniform_flac_key(p)) for t, p in have]
+        # Cursor WAJIB durasi aktual file, bukan t["end"] jadwal:
+        # stem bahasa lain (mode all, EN di timing ID) turn-nya bisa
+        # lebih panjang dari slot ID (atempo clamp); silence jeda
+        # menyerap kelebihan itu. Cursor jadwal membuat silence jeda
+        # ditambah penuh sesudah turn panjang, drift menumpuk
+        # (+16,4 dtk part1 G02) dan guard concat menolak render.
         parts, cursor = [], 0.0
-        for t, p in have:
+        for _ti, (t, p) in enumerate(have):
+            if cursor > t["start"] + 0.10:
+                print(f"PERINGATAN drift audio {lang}: turn {t['n']} "
+                      f"mulai {cursor - t['start']:.3f} dtk terlambat "
+                      "dari jadwal (file turn sebelumnya lebih panjang "
+                      "dari slotnya)", flush=True)
             if t["start"] > cursor + 0.01:
                 parts.append(sil(round(t["start"] - cursor, 3)))
+                cursor = t["start"]
             parts.append(p)
-            cursor = t["end"]
+            cursor += probe_dur(p)
         if cursor < self.duration - 0.01:
             parts.append(sil(round(self.duration - cursor, 3)))
         if not parts:
@@ -4900,14 +6426,15 @@ class Renderer:
         # subtitle lepas). Transcode sederhana concat->WAV tepat
         # durasinya; WAV itu yang masuk mix.
         narr_raw = self.work / f"narration_concat_{lang}_{layers}_raw.wav"
-        _out, _err = run(["ffmpeg", "-y", "-v", "error", "-f", "concat",
-             "-safe", "0", "-i", str(lst), "-af",
-             f"aresample={self.sample_rate},asetpts=PTS-STARTPTS",
-             "-ar", str(self.sample_rate), "-ac", "2",
-             "-c:a", "pcm_s16le", str(narr_raw)],
-            "audio: concat narasi ke WAV stereo",
-            total_s=dur, base_pct=progress_base,
-            span_pct=progress_span * 0.15)
+        with Phase("audio: concat narasi"):
+            _out, _err = run(["ffmpeg", "-y", "-v", "error", "-f", "concat",
+                 "-safe", "0", "-i", str(lst), "-af",
+                 f"aresample={self.sample_rate},asetpts=PTS-STARTPTS",
+                 "-ar", str(self.sample_rate), "-ac", "2",
+                 "-c:a", "pcm_s16le", str(narr_raw)],
+                "audio: concat narasi ke WAV stereo",
+                total_s=dur, base_pct=progress_base,
+                span_pct=progress_span * 0.15)
         if "decode_frame" in _err or "blocksize" in _err:
             raise SystemExit(
                 "concat narasi: ffmpeg membuang frame FLAC "
@@ -4920,18 +6447,47 @@ class Renderer:
                 f"timeline {dur:.2f} dtk. Cek channel/sample-rate "
                 "file narasi vs silence; render dihentikan agar "
                 "narator tidak hilang di scene akhir.")
-        narr_wav = self.work / f"narration_concat_{lang}_{layers}.wav"
-        run(["ffmpeg", "-y", "-v", "error", "-i", str(narr_raw), "-af",
-             f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
-             f"apad=whole_dur={dur:.3f}",
-             "-ar", str(self.sample_rate), "-ac", "2",
-             "-c:a", "pcm_s16le", str(narr_wav)])
-        inputs = ["-i", str(narr_wav)]
-        filt = [f"[0:a]aresample={self.sample_rate},{NARR_CHAIN},"
+        # Staging narasi: "inline" = trim/pad langsung di graph mix
+        # (hemat satu pass WAV penuh), "wav" = jalur lama
+        # (concat -> WAV -> trim/pad WAV) yang dipakai sebagai
+        # REFERENSI pembanding di test regresi: kedua jalur wajib
+        # menghasilkan berkas WAV yang identik byte per byte.
+        _staging = (os.environ.get("LOTM_NARR_STAGING", "inline")
+                    or "inline").strip().lower()
+        if _staging == "wav":
+            narr_wav = self.work / f"narration_concat_{lang}_{layers}.wav"
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(narr_raw), "-af",
+                 f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+                 f"apad=whole_dur={dur:.3f}",
+                 "-ar", str(self.sample_rate), "-ac", "2",
+                 "-c:a", "pcm_s16le", str(narr_wav)])
+            narr_input, narr_pre = narr_wav, ""
+        else:
+            # Trim/pad narasi DI DALAM graph mix: sampel sama dengan
+            # jalur WAV (rantai atrim->asetpts->apad identik), tanpa
+            # menulis+ membaca ulang WAV stereo sepanjang part.
+            narr_input = narr_raw
+            narr_pre = (f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+                        f"apad=whole_dur={dur:.3f},")
+        inputs = ["-i", str(narr_input)]
+        filt = [f"[0:a]{narr_pre}aresample={self.sample_rate},{NARR_CHAIN},"
                 f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
                 f"volume={0.0 if layers == 'bgm-sfx' else float(cfg['narration_volume']):.3f}[narr]"]
         main_inputs = ["narr"]
-        if music_path and layers != "narrator":
+        if bgm_plan is not None and layers != "narrator":
+            import bgm as bgm_mod
+            _mult = (music_loop_multiplier_expr(
+                        [(r[1], r[2]) for r in loop_ranges], cfg)
+                    if music_loop_multiplier_expr else "1")
+            _first = len([i for i in inputs if i == "-i"])
+            _inputs, _filters, _label = bgm_mod.bgm_filter_segments(
+                bgm_plan, _first, dur, sample_rate=self.sample_rate,
+                crossfade=bgm_crossfade, loop_multiplier=_mult)
+            inputs += _inputs
+            filt += _filters
+            if _label:
+                main_inputs.append(_label)
+        elif music_path and layers != "narrator":
             mi = len([i for i in inputs if i == "-i"])
             inputs += ["-i", str(music_path)]
             # Musik pendek: copy berikutnya masuk crossfade
@@ -5123,18 +6679,21 @@ class Renderer:
         raw = self.work / (Path(out_name).stem + "_raw.wav")
         script = self.work / f"filter_audio_{lang}_{layers}.txt"
         script.write_text(";\n".join(filt))
-        run(["ffmpeg", "-y", "-v", "error", *inputs,
-             fc_opt(), str(script), "-map", "[premaster]",
-             "-ar", str(self.sample_rate), "-ac", "2", "-c:a", "pcm_s16le", str(raw)],
-            "audio: mix narasi+musik+SFX",
-            total_s=dur, base_pct=progress_base + progress_span * 0.15,
-            span_pct=progress_span * 0.65)
-        _, err = run(["ffmpeg", "-hide_banner", "-i", str(raw), "-vn",
-                      "-af", f"loudnorm=I={self.loudness_lufs:g}:TP={self.true_peak_db:g}:LRA=11:print_format=json",
-                      "-f", "null", "-"], "audio: loudnorm measure",
-                      total_s=dur,
-                      base_pct=progress_base + progress_span * 0.80,
-                      span_pct=progress_span * 0.12)
+        with Phase("audio: mix narasi+musik+SFX"):
+            run(["ffmpeg", "-y", "-v", "error", *inputs,
+                 fc_opt(), str(script), "-map", "[premaster]",
+                 "-ar", str(self.sample_rate), "-ac", "2",
+                 "-c:a", "pcm_s16le", str(raw)],
+                "audio: mix narasi+musik+SFX",
+                total_s=dur, base_pct=progress_base + progress_span * 0.15,
+                span_pct=progress_span * 0.65)
+        with Phase("audio: loudnorm measure"):
+            _, err = run(["ffmpeg", "-hide_banner", "-i", str(raw), "-vn",
+                          "-af", f"loudnorm=I={self.loudness_lufs:g}:TP={self.true_peak_db:g}:LRA=11:print_format=json",
+                          "-f", "null", "-"], "audio: loudnorm measure",
+                          total_s=dur,
+                          base_pct=progress_base + progress_span * 0.80,
+                          span_pct=progress_span * 0.12)
         m = json.loads(re.search(r"\{\s*\"input_i\".*?\n\}", err, re.S).group(0))
         # Gain KONSTAN (bukan loudnorm dynamic = break, dan thunder
         # tidak dihantam ulang kompresor/limiter mastering): naik ke
@@ -5150,22 +6709,50 @@ class Renderer:
             # salah satu layer jadi terlalu keras/pelan.
             gain_db = 0.0
         gain_db = max(-12.0, min(12.0, gain_db))
-        run(["ffmpeg", "-y", "-v", "error", "-i", str(raw),
-             "-af", f"volume={gain_db:.2f}dB,{SAFETY_LIMITER},aresample={self.sample_rate}",
-             "-ar", str(self.sample_rate), "-ac", "2", str(out)],
-            "audio: gain konstan + limiter",
-            total_s=dur, base_pct=progress_base + progress_span * 0.92,
-            span_pct=progress_span * 0.08)
-        meta.write_text(json.dumps({"hash": h, "loudnorm_measured": m,
-                                    "constant_gain_db": gain_db,
-                                    "oneshots": oneshots,
-                                    "loop_ranges": loop_ranges}))
+        with Phase("audio: gain + limiter"):
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(raw),
+                 "-af", f"volume={gain_db:.2f}dB,{SAFETY_LIMITER},aresample={self.sample_rate}",
+                 "-ar", str(self.sample_rate), "-ac", "2", str(out)],
+                "audio: gain konstan + limiter",
+                total_s=dur, base_pct=progress_base + progress_span * 0.92,
+                span_pct=progress_span * 0.08)
+        _atomic_write_text(meta, json.dumps(
+            {"hash": h, "loudnorm_measured": m,
+             "constant_gain_db": gain_db,
+             "oneshots": oneshots,
+             "loop_ranges": loop_ranges}))
+        # Guard akhir: durasi audio hasil mix harus sama dengan
+        # timeline. Kalau lebih pendek, narator/SFX hilang di scene
+        # akhir — gagal loudly, jangan diam-diam saja.
+        self._check_audio_duration(out, dur)
         print(f"audio mix {probe_dur(out):.2f}s premaster "
               f"I={m['input_i']} LUFS TP={m['input_tp']} dB, "
               f"gain konstan {gain_db:+.2f} dB -> target -16 LUFS, "
               f"sfx {len(oneshots)} oneshot + {len(loop_ranges)} loop",
               flush=True)
+        # Intermediate WAV per stem ~563MB x3; kuota disk VM penuh
+        # karenanya (2026-12-30). Hasil final + hash checkpoint cukup
+        # untuk resume; intermediate bisa dibuat ulang. narr_wav
+        # hanya ada di staging "wav".
+        for _tmp in (narr_raw, locals().get("narr_wav"), raw):
+            try:
+                if _tmp is not None:
+                    _tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
         return out
+
+    def _check_audio_duration(self, out, dur):
+        """Durasi audio hasil mix harus sama dengan timeline; kalau
+        lebih pendek, narator/SFX hilang di scene akhir — gagal
+        loudly, jangan diam-diam saja."""
+        got = probe_dur(out)
+        if abs(got - dur) > 0.35:
+            raise SystemExit(
+                f"audio mix tidak lengkap: durasi {got:.2f} dtk vs "
+                f"timeline {dur:.2f} dtk. Render dihentikan agar "
+                "narator tidak hilang di scene akhir.")
+        return got
 
     def build_subtitles(self, language=None):
         """Subtitle FILE TERPISAH (aturan Arthur 2026-12-21): video bersih
@@ -5179,11 +6766,15 @@ class Renderer:
             ms = int(round(s * 1000))
             return (f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:"
                     f"{ms // 1000 % 60:02d},{ms % 1000:03d}")
+        _wrap_chars = 34 if getattr(self, "portrait", False) else 54
+        _chunk_chars = 68 if getattr(self, "portrait", False) else 104
+
         def wrap(text):
-            # maks 2 baris: chunk dibatasi <=104 char, wrap 54 char/baris
+            # maks 2 baris: landscape wrap 54 char/baris, portrait
+            # 34 char/baris supaya terbaca di HP tanpa menutup sprite
             words, lines, cur = text.split(), [], ""
             for w in words:
-                if len(cur) + len(w) + 1 > 54 and cur:
+                if len(cur) + len(w) + 1 > _wrap_chars and cur:
                     lines.append(cur); cur = w
                 else:
                     cur = (cur + " " + w).strip()
@@ -5191,28 +6782,34 @@ class Renderer:
                 lines.append(cur)
             return lines[:2] if len(lines) <= 2 else [lines[0], " ".join(lines[1:])]
         def chunks(text):
-            if len(text) <= 104:
+            if len(text) <= _chunk_chars:
                 return [text]
             words, out, cur = text.split(), [], ""
             for w in words:
-                if len(cur) + len(w) + 1 > 100 and cur:
+                if len(cur) + len(w) + 1 > _chunk_chars - 4 and cur:
                     out.append(cur); cur = w
                 else:
                     cur = (cur + " " + w).strip()
             if cur:
                 out.append(cur)
             return out
-        ass = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1920",
-               "PlayResY: 1080", "", "[V4+ Styles]",
+        _portrait = getattr(self, "portrait", False)
+        _play_x, _play_y = ((PORTRAIT_FMT_W, PORTRAIT_FMT_H)
+                            if _portrait else (1920, 1080))
+        _font_pt = max(self.subtitle_pt, 54) if _portrait else self.subtitle_pt
+        _margin_lr, _margin_v = (64, 140) if _portrait else (120, 48)
+        ass = ["[Script Info]", "ScriptType: v4.00+",
+               f"PlayResX: {_play_x}", f"PlayResY: {_play_y}",
+               "", "[V4+ Styles]",
                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
                "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
                "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
                "MarginL, MarginR, MarginV, Encoding",
-               f"Style: Default,Arial,{self.subtitle_pt},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,"
-               "-1,0,0,0,100,100,0,0,1,3,1,2,120,120,48,1", "",
+               f"Style: Default,Arial,{_font_pt},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,"
+               f"-1,0,0,0,100,100,0,0,1,3,1,2,{_margin_lr},{_margin_lr},{_margin_v},1", "",
                "[Events]",
                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
-        lang = str(language or self.language).lower()
+        lang = normalize_language(language or self.language)
         turns = self.turns
         if lang != self.language:
             rows = self._language_rows(lang)
@@ -5263,7 +6860,7 @@ class Renderer:
         srt_path = self.work / f"subtitle-{lang}.srt"
         ass_path.write_text("\n".join(ass) + "\n", encoding="utf-8")
         srt_path.write_text("\n".join(srt), encoding="utf-8")
-        print(f"subtitle terpisah: {cue} cue ASS {self.subtitle_pt}pt + SRT "
+        print(f"subtitle terpisah: {cue} cue ASS {_font_pt}pt + SRT "
               f"(video bersih tanpa subtitle burned)", flush=True)
         return ass_path, srt_path
 
@@ -5284,7 +6881,131 @@ class Renderer:
             base = f"draft-{self.part}"
         else:
             base = f"{self.mode}-{self.part}"
-        return f"{base}-{self.language}-{self.render_mode}{suffix}"
+        return (f"{base}-{self.language}-{self.render_mode}"
+                + ("-portrait" if getattr(self, "portrait", False) else "")
+                + suffix)
+
+    def _assemble_chunked(self, seg_files, audio, subtitles, out,
+                          mux_subtitle=None):
+        """Final assembly checkpoint per segmen (fix 2026-12-30).
+
+        Jalur lama: satu final encode monolitik seluruh part (51 mnt
+        FHD, preset fast) tanpa checkpoint; VM restart di 94,6%
+        membuang seluruh final encode. Di sini tiap segmen di-encode
+        final (CRF/preset final, video-only) sebagai chunk persis
+        [start,end) termasuk separuh crossfade kedua batas dari
+        segmen tetangga, di-cache hash di work/final-video-chunks/;
+        restart hanya kehilangan chunk yang sedang jalan. Chunk
+        digabung stream-copy (keyframe di frame 0, parameter identik)
+        dan audio utuh di-encode AAC sekali saat mux terakhir,
+        sehingga tidak ada celah priming AAC per chunk."""
+        bounds = self.segment_bounds()
+        chunk_dir = self.work / "final-video-chunks"
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        chunks = []
+        for gi, (start, end) in enumerate(bounds):
+            idxs = [j for j in (gi - 1, gi, gi + 1)
+                    if 0 <= j < len(seg_files)]
+            payload = [VERSION, "final-chunk-v1", self.W, self.H,
+                       self.fin_crf, self.fin_preset, FPS,
+                       round(start, 3), round(end, 3),
+                       [(self._asset_stamp(Path(seg_files[j][0])),
+                         content_fingerprint(Path(seg_files[j][0])))
+                        for j in idxs],
+                       [round(seg_files[j][1], 3) for j in idxs],
+                       self.transition_type, self.transition_duration]
+            h = hashlib.sha256(json.dumps(
+                payload, sort_keys=True, default=str).encode()).hexdigest()
+            chunk = chunk_dir / f"chunk{gi:03d}.mp4"
+            meta = chunk.with_suffix(".json")
+            if chunk.exists() and meta.exists():
+                try:
+                    m = json.loads(meta.read_text())
+                    if (m["hash"] == h
+                            and abs(probe_dur(chunk) - (end - start)) < 0.6):
+                        print(f"final chunk {gi + 1}/{len(bounds)} "
+                              f"checkpoint skip", flush=True)
+                        chunks.append(chunk)
+                        continue
+                except Exception:
+                    pass
+            inputs, filters = [], []
+            for j in idxs:
+                inputs += ["-i", str(seg_files[j][0])]
+            cur, acc = "0:v", seg_files[idxs[0]][1]
+            chain_start = bounds[idxs[0]][0] - (
+                0.0 if idxs[0] == 0
+                else self.trans_side(self.seg_groups[idxs[0]][0]))
+            for k, j in enumerate(idxs[1:], 1):
+                xf = 2 * self.trans_side(self.seg_groups[j][0])
+                nxt = f"cxf{k}"
+                filters.append(
+                    f"[{cur}][{k}:v]xfade=transition=fade:"
+                    f"duration={xf:.3f}:offset={acc - xf:.3f}[{nxt}]")
+                acc = acc + seg_files[j][1] - xf
+                cur = nxt
+            trim0 = start - chain_start
+            filters.append(
+                f"[{cur}]trim=start={trim0:.3f}:duration={end-start:.3f},"
+                f"setpts=PTS-STARTPTS,format=yuv420p[vout]")
+            script = self.work / f"filter_finalchunk{gi:03d}.txt"
+            script.write_text(";\n".join(filters))
+            tmp = chunk.with_suffix(".tmp.mp4")
+            run(["ffmpeg", "-y", "-v", "error",
+                 *filter_threads(), *inputs,
+                 fc_opt(), str(script),
+                 "-map", "[vout]", "-t", f"{end-start:.3f}", "-an",
+                 "-c:v", "libx264", "-preset", self.fin_preset,
+                 "-crf", self.fin_crf, "-pix_fmt", "yuv420p",
+                 "-r", str(FPS), "-g", "250", "-sc_threshold", "0",
+                 "-force_key_frames", "expr:eq(n,0)",
+                 "-video_track_timescale", "30000", str(tmp)],
+                f"final chunk {gi + 1}/{len(bounds)}",
+                total_s=end - start,
+                base_pct=85 + 14 * gi / len(bounds),
+                span_pct=14 / len(bounds))
+            tmp.replace(chunk)
+            _atomic_write_text(meta, json.dumps(
+                {"hash": h, "duration": end - start}))
+            print(f"final chunk {gi + 1}/{len(bounds)} selesai "
+                  f"[{start:.2f}-{end:.2f}] dur={probe_dur(chunk):.3f}s",
+                  flush=True)
+            chunks.append(chunk)
+        lst = self.work / "final_chunk_list.txt"
+        lst.write_text("".join(
+            f"file '{c.resolve()}'\n" for c in chunks))
+        inputs = ["-f", "concat", "-safe", "0", "-i", str(lst)]
+        _next_idx = 1
+        audio_idx = subtitle_idx = None
+        if audio:
+            audio_idx = _next_idx; _next_idx += 1
+            inputs += ["-i", str(audio)]
+        if mux_subtitle:
+            subtitle_idx = _next_idx
+            inputs += ["-i", str(mux_subtitle)]
+        run(["ffmpeg", "-y", "-v", "error", *inputs,
+             "-map", "0:v",
+             *([ "-map", f"{audio_idx}:a"] if audio else ["-an"]),
+             *([ "-map", f"{subtitle_idx}:s", "-c:s", "mov_text",
+                 "-metadata:s:s:0",
+                 f"language={language_stream_code(self.language)}",
+                 "-metadata:s:s:0",
+                 f"title={language_label(self.language, self.language_specs.get(self.language))}"]
+               if mux_subtitle else []),
+             "-t", f"{self.duration:.3f}",
+             "-c:v", "copy",
+             *([ "-c:a", "aac", "-b:a", self.audio_bitrate,
+                 "-ar", str(self.sample_rate), "-ac", "2"]
+               if audio else []),
+             "-movflags", "+faststart", str(out)],
+            "final mux stream-copy" + (" + AAC256" if audio else " bisu"),
+            total_s=self.duration, base_pct=99, span_pct=1)
+        dur = probe_dur(out)
+        if abs(dur - self.duration) > 1.0:
+            raise SystemExit(
+                f"final chunked: durasi {dur:.3f}s beda >1dtk dari "
+                f"timeline {self.duration:.3f}s")
+        return out
 
     def assemble(self, seg_files, audio, subtitles, mux_subtitle=None,
                  out_name=None):
@@ -5293,11 +7014,99 @@ class Renderer:
         elif self.out_override:
             out = Path(os.path.expanduser(self.out_override))
             if not out.is_absolute():
-                out = ROOT / out
+                out = self.project_root / out
         else:
             out = self.output_dir / (
                 f"{self._output_stem()}-{self.W}x{self.H}.mp4")
         out.parent.mkdir(parents=True, exist_ok=True)
+        # Checkpoint output final: encode CRF33 satu pass atas part
+        # penuh itu mahal (puluhan menit). Kalau segmen + audio +
+        # subtitle + parameter encode tidak berubah, output yang sudah
+        # ada dipakai lagi (resume) — tidak render ulang final.
+        final_meta = out.with_suffix(".final.json")
+        _seg_ids = [(str(f), self._asset_stamp(f),
+                     content_fingerprint(f)) for f, _ in seg_files]
+        _sub_ids = [(str(s), self._asset_stamp(s),
+                     content_fingerprint(s)) for s in subtitles]
+        final_hash = hashlib.sha256(json.dumps(
+            [VERSION, self.mode, self.part, self.language, self.render_mode,
+             self.W, self.H, self.fps, self.fin_crf, self.fin_preset,
+             self.audio_bitrate, self.sample_rate,
+             round(self.duration, 3), bool(mux_subtitle),
+             getattr(self, 'ss', None), getattr(self, 'transition_type', None),
+             getattr(self, 'transition_duration', None),
+             hashlib.sha256(json.dumps(
+                 getattr(self, 'cfg', {}), sort_keys=True, default=str).encode()
+             ).hexdigest(),
+             [round(d, 3) for _f, d in seg_files],
+             (self.segment_bounds()
+              if len(seg_files) == len(getattr(self, "seg_groups", []))
+              and all(g and "start" in g[0] and "end" in g[-1]
+                      for g in self.seg_groups) else None),
+             (str(mux_subtitle), self._asset_stamp(mux_subtitle),
+              content_fingerprint(mux_subtitle)) if mux_subtitle else None,
+             [sc.get("title") or sc.get("label")
+              for sc in getattr(self, 'scenes', [])]
+             if self.mode in ("preview", "proof") else None,
+             _seg_ids,
+             (self._asset_stamp(audio), content_fingerprint(audio))
+             if audio else None, _sub_ids],
+            sort_keys=True, default=str).encode()).hexdigest()
+        if not self._final_checkpoint(out, final_hash):
+            if (self.mode in ("production", "draft")
+                    and len(seg_files) > 1
+                    and len(getattr(self, "seg_groups", []))
+                    == len(seg_files)
+                    and all(g and "start" in g[0] and "end" in g[-1]
+                            for g in self.seg_groups)):
+                # Final per chunk checkpoint: restart hanya kehilangan
+                # chunk berjalan, bukan encode monolitik seluruh part.
+                with Phase("encode final chunked"):
+                    self._assemble_chunked(
+                        seg_files, audio, subtitles, out,
+                        mux_subtitle=mux_subtitle)
+                _atomic_write_text(final_meta, json.dumps(
+                    {"hash": final_hash, "duration": self.duration}))
+            else:
+                self._encode_final(seg_files, audio, mux_subtitle, out,
+                                   final_hash, final_meta)
+        print(f"100.0% selesai {out} dur={probe_dur(out):.2f}s "
+              f"size={out.stat().st_size}", flush=True)
+        import shutil
+        for sub in subtitles:
+            _lang = next((x for x in sorted(self.all_languages(),
+                                             key=len, reverse=True)
+                          if sub.stem.endswith("-" + x)), None)
+            dest = out.with_name(
+                f"{out.stem}-{_lang}{sub.suffix}"
+                if _lang else out.with_suffix(sub.suffix).name)
+            shutil.copyfile(sub, dest)
+            print(f"subtitle terpisah: {dest} size={dest.stat().st_size}",
+                  flush=True)
+        return out
+
+    def _final_checkpoint(self, out, final_hash):
+        """True bila output final boleh dipakai apa adanya.
+
+        Encode final (CRF33 atas part penuh) mahal; kalau segmen +
+        audio + subtitle + parameter encode sama persis, output yang
+        sudah ada dipakai lagi (resume) tanpa render ulang."""
+        meta = out.with_suffix(".final.json")
+        if not (out.exists() and meta.exists()):
+            return False
+        try:
+            m = json.loads(meta.read_text())
+        except Exception:
+            return False
+        if m.get("hash") != final_hash:
+            return False
+        return abs(probe_dur(out) - self.duration) < 1.0
+
+    def _encode_final(self, seg_files, audio, mux_subtitle, out,
+                      final_hash, final_meta):
+        """Encode final (segmen + audio [+ subtitle track]) jadi file
+        output. Dipisah dari assemble() supaya checkpoint output final
+        bisa melewati encode ini tanpa mengubah hasil visual/audio."""
         inputs = []
         for f, _ in seg_files:
             inputs += ["-i", str(f)]
@@ -5317,11 +7126,14 @@ class Renderer:
                     title_idxs.append((len(seg_files) + 1 + len(title_idxs),
                                        title, sc["start"], sc["end"]))
                     inputs += ["-i", str(self.scene_title_png(title))]
-        audio_idx = len(seg_files) + (1 if label_idx is not None else 0) + len(title_idxs)
-        inputs += ["-i", str(audio)]
+        audio_idx = None
+        _next_idx = len(seg_files) + (1 if label_idx is not None else 0) + len(title_idxs)
+        if audio:
+            audio_idx = _next_idx; _next_idx += 1
+            inputs += ["-i", str(audio)]
         subtitle_idx = None
         if mux_subtitle:
-            subtitle_idx = audio_idx + 1
+            subtitle_idx = _next_idx
             inputs += ["-i", str(mux_subtitle)]
         filters = []
         cur, acc = "0:v", seg_files[0][1]
@@ -5349,33 +7161,30 @@ class Renderer:
         filters.append(f"[{cur}]format=yuv420p[vout]")
         script = self.work / "filter_final.txt"
         script.write_text(";\n".join(filters))
-        run(["ffmpeg", "-y", "-v", "error", "-filter_complex_threads", "4", *inputs,
+        with Phase("encode final"):
+            run(["ffmpeg", "-y", "-v", "error", *filter_threads(), *inputs,
              fc_opt(), str(script),
-             "-map", "[vout]", "-map", f"{audio_idx}:a",
+             "-map", "[vout]",
+             *([ "-map", f"{audio_idx}:a"] if audio else ["-an"]),
              *([ "-map", f"{subtitle_idx}:s",
                  "-c:s", "mov_text",
-                 "-metadata:s:s:0", f"language={self.language}",
                  "-metadata:s:s:0",
-                 f"title={'Bahasa Indonesia' if self.language == 'id' else 'English'}"]
+                 f"language={language_stream_code(self.language)}",
+                 "-metadata:s:s:0",
+                 f"title={language_label(self.language, self.language_specs.get(self.language))}"]
                if subtitle_idx is not None else []),
              "-t", f"{self.duration:.3f}",
              "-c:v", "libx264", "-preset", self.fin_preset, "-crf", self.fin_crf,
              "-pix_fmt", "yuv420p", "-r", str(FPS),
-             "-c:a", "aac", "-b:a", self.audio_bitrate, "-ar", str(self.sample_rate), "-ac", "2",
+             *([ "-c:a", "aac", "-b:a", self.audio_bitrate,
+                 "-ar", str(self.sample_rate), "-ac", "2"]
+               if audio else []),
              "-movflags", "+faststart", str(out)],
-            "final encode bersih + AAC256", total_s=self.duration,
+            "final encode bersih" + (" + AAC256" if audio else " bisu"),
+            total_s=self.duration,
             base_pct=85, span_pct=15)
-        print(f"100.0% selesai {out} dur={probe_dur(out):.2f}s "
-              f"size={out.stat().st_size}", flush=True)
-        import shutil
-        for sub in subtitles:
-            _lang = sub.stem.rsplit("-", 1)[-1]
-            dest = out.with_name(
-                f"{out.stem}-{_lang}{sub.suffix}"
-                if _lang in LANGUAGES else out.with_suffix(sub.suffix).name)
-            shutil.copyfile(sub, dest)
-            print(f"subtitle terpisah: {dest} size={dest.stat().st_size}",
-                  flush=True)
+        _atomic_write_text(final_meta, json.dumps(
+            {"hash": final_hash, "duration": self.duration}))
         return out
 
     # ---------- render per segment merge-ready + merge stream-copy ----------
@@ -5422,12 +7231,13 @@ class Renderer:
         inputs += ["-i", str(audio)]
         filters.append(f"[{audio_idx}:a]atrim=start={start:.3f}:end={end:.3f},"
                        f"asetpts=PTS-STARTPTS[aout]")
-        outdir = Path(outdir) if outdir else ROOT / "output" / "segments" / self.part
+        outdir = (Path(outdir) if outdir else
+                  self.output_dir / "segments" / self.part)
         outdir.mkdir(parents=True, exist_ok=True)
         out = outdir / f"seg{gi:03d}.mp4"
         script = self.work / f"filter_mergeseg{gi:03d}.txt"
         script.write_text(";\n".join(filters))
-        run(["ffmpeg", "-y", "-v", "error", "-filter_complex_threads", "4",
+        run(["ffmpeg", "-y", "-v", "error", *filter_threads(),
              *inputs, fc_opt(), str(script),
              "-map", "[vout]", "-map", "[aout]",
              "-t", f"{end-start:.3f}",
@@ -5466,7 +7276,7 @@ class Renderer:
             if params(f) != base:
                 raise SystemExit(f"merge: parameter encode beda di {f.name}")
             total += probe_dur(f)
-        out = Path(out) if out else ROOT / "output" / \
+        out = Path(out) if out else self.output_dir / \
             f"draft-v5g02-{self.part}-{self.W}x{self.H}-merged.mp4"
         lst = self.work / "merge_list.txt"
         lst.write_text("".join(f"file '{f.resolve()}'\n" for f in files))
@@ -5483,7 +7293,136 @@ class Renderer:
         return out
 
 
+    def _verify_all_outputs(self, silent_video, full_mixes,
+                            subtitle_files, merged_video):
+        """Verifikasi durasi output mode all (Arthur 2026-12-31).
+
+        Video bisu, tiap full mix, subtitle, dan video gabungan
+        bahasa terpilih wajib match durasi timeline; mismatch =
+        berhenti dengan laporan, bukan output drift diam-diam."""
+        problems = []
+        def _check(label, path, tolerance):
+            dur = probe_dur(path)
+            print(f"verifikasi durasi {label}: {dur:.3f} dtk "
+                  f"(timeline {self.duration:.3f} dtk)", flush=True)
+            if abs(dur - self.duration) > tolerance:
+                problems.append(
+                    f"{label} {Path(path).name} durasi {dur:.3f} dtk, "
+                    f"timeline {self.duration:.3f} dtk")
+            return dur
+        _check("video bisu", silent_video, 1.0)
+        _probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=index", "-of", "csv=p=0",
+             str(silent_video)], capture_output=True, text=True)
+        if (_probe.stdout or "").strip():
+            problems.append(
+                f"video bisu {Path(silent_video).name} masih punya "
+                "stream audio")
+        for lang, path in full_mixes.items():
+            _check(f"full mix {lang}", path, 0.35)
+        _check(f"video gabungan {self.language}", merged_video, 1.0)
+        for lang, paths in subtitle_files.items():
+            for path in paths:
+                if Path(path).suffix.lower() != ".srt":
+                    continue
+                ends = re.findall(
+                    r"-->\s*(\d+):(\d+):(\d+),(\d+)",
+                    Path(path).read_text(encoding="utf-8"))
+                if not ends:
+                    problems.append(f"subtitle {lang} {Path(path).name} "
+                                    "tidak punya cue")
+                    continue
+                h, m, sec, ms = (int(x) for x in ends[-1])
+                last = h * 3600 + m * 60 + sec + ms / 1000.0
+                print(f"verifikasi subtitle {lang}: cue terakhir "
+                      f"selesai {last:.3f} dtk "
+                      f"(timeline {self.duration:.3f} dtk)", flush=True)
+                if last > self.duration + 0.35:
+                    problems.append(
+                        f"subtitle {lang} {Path(path).name} cue "
+                        f"terakhir {last:.3f} dtk melewati timeline "
+                        f"{self.duration:.3f} dtk")
+        if problems:
+            raise SystemExit(
+                "render-mode all: output tidak match durasi:\n  "
+                + "\n  ".join(problems))
+        return True
+
     def run_all(self):
+        """Render penuh. Ringkasan profiling per fase dicetak di
+        akhir (LOTM_PROFILE=1) — alat untuk Enhancement-1
+        (profiling dulu, baru optimasi)."""
+        try:
+            result = self._run_all()
+            self._donation_step(result)
+            return result
+        finally:
+            print_profile()
+
+    def _donation_step(self, result):
+        """Potongan thanks donasi sesudah render part penuh.
+
+        Hanya production part penuh (bukan scene/context/draft/
+        preview). Tanpa screenshot = tidak ada apa-apa, video utama
+        apa adanya. Ada screenshot: potongan thanks terpisah
+        parameter persis final utama dibuat di output/; append
+        (config donation.append / --donation-append) menggabung
+        stream-copy jadi file baru, video utama tidak disentuh.
+        Mode all/video: hanya potongan terpisah (durasi track
+        YouTube tidak boleh berubah diam-diam)."""
+        if self.mode != "production" or self.scene_sel:
+            return None
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import donation as don_mod
+        dcfg = don_mod.donation_config(self.cfg)
+        enabled = (dcfg.get("enabled", True)
+                   if self.donation_opt is None else self.donation_opt)
+        if not enabled:
+            return None
+        images = don_mod.find_donation_images(
+            self.project_root, self.cfg,
+            explicit=self.donation_image)
+        if not images:
+            print("donasi: tidak ada screenshot di "
+                  f"{dcfg.get('dir') or 'assets/donation'}; "
+                  "video apa adanya tanpa potongan thanks",
+                  flush=True)
+            return None
+        music = self.tl.get("music", {}) or {}
+        out = self.output_dir / (
+            f"thanks-donation-{self.part}-{self.language}-"
+            f"{self.W}x{self.H}.mp4")
+        info = don_mod.render_thanks_segment(
+            self.project_root, self.cfg, out, images,
+            music_file=music.get("file"),
+            music_volume=music.get("gain"),
+            narration_file=self.donation_narration,
+            width=self.W, height=self.H, fps=self.fps,
+            work_dir=self.work / "donation")
+        append = (dcfg.get("append", False)
+                  if self.donation_append_opt is None
+                  else self.donation_append_opt)
+        main_out = result if isinstance(result, Path) else None
+        if append and main_out is not None:
+            joined = main_out.with_name(
+                main_out.stem + "-with-donation.mp4")
+            don_mod.concat_copy(main_out, info["path"], joined)
+            print("donasi: hasil gabungan stream-copy "
+                  f"{joined} (video utama tetap {main_out})",
+                  flush=True)
+        elif append:
+            print("donasi: append diminta tapi mode "
+                  f"{self.render_mode} menghasilkan track terpisah; "
+                  "potongan thanks tidak digabung otomatis, "
+                  "gabung manual -c copy (README)", flush=True)
+        else:
+            print("donasi: potongan thanks terpisah siap gabung "
+                  "-c copy (README); video utama tidak diubah",
+                  flush=True)
+        return info
+
+    def _run_all(self):
         print(f"mode={self.mode} part={self.part} scenes={len(self.scenes)} "
               f"segments={len(self.seg_groups)} duration={self.duration:.1f}s "
               f"out={self.W}x{self.H} canvas={self.CW}x{self.CH} (SS={self.ss}) "
@@ -5523,32 +7462,50 @@ class Renderer:
                 progress_base=81.0, progress_span=4.0)
             return self.assemble(seg_files, audio, [])
         if self.render_mode == "all":
-            print("81.0% semua elemen terpisah: video BGM+SFX, "
-                  "narator EN+ID, subtitle EN+ID", flush=True)
-            video_audio = self.build_audio(
-                layers="bgm-sfx", out_name="mix-bgm-sfx.wav",
-                progress_base=81.0, progress_span=1.3)
-            video = self.assemble(
-                seg_files, video_audio, [],
-                out_name=(f"{self._output_stem('-video-bgm-sfx')}"
-                          f"-{self.W}x{self.H}.mp4"))
-            outputs = [video]
+            # Mode all YouTube (Arthur 2026-12-31): satu video BISU,
+            # full mix narator+BGM+SFX terpisah per bahasa, subtitle
+            # terpisah per bahasa, plus video gabungan dengan full
+            # mix bahasa terpilih (--language). Bahasa mengikuti
+            # timeline: lama id+en, baru id+en+en-gb (EN Amerika
+            # tetap, en-gb tambahan terpisah, tidak menimpa).
+            langs = self.all_languages()
+            print("81.0% semua elemen terpisah: video bisu, full mix "
+                  + "+".join(langs) + ", subtitle "
+                  + "+".join(langs)
+                  + f", gabungan {self.language}", flush=True)
             import shutil
-            for _li, lang in enumerate(LANGUAGES):
-                narr = self.build_audio(
-                    layers="narrator", language=lang,
-                    out_name=f"mix-narrator-{lang}.wav",
-                    progress_base=82.3 + _li * 1.3, progress_span=1.3)
-                dest = self.output_dir / (
-                    f"{self._output_stem(f'-narrator-{lang}')}.wav")
-                shutil.copyfile(narr, dest)
+            full_mixes, subtitle_files, outputs = {}, {}, []
+            _span = 13.0 / max(1, len(langs))
+            for _li, lang in enumerate(langs):
+                mix = self.build_audio(
+                    layers="full", language=lang,
+                    out_name=f"mix-full-{lang}.wav",
+                    progress_base=81.0 + _li * _span,
+                    progress_span=_span)
+                dest = self._encode_audio_output(
+                    mix, self.output_dir /
+                    self._output_stem(f'-audio-full-{lang}'))
+                full_mixes[lang] = dest
                 outputs.append(dest)
+                subtitle_files[lang] = []
                 for sub in self.build_subtitles(language=lang):
                     sdest = self.output_dir / (
                         f"{self._output_stem(f'-subtitle-{lang}')}"
                         f"{sub.suffix}")
                     shutil.copyfile(sub, sdest)
+                    subtitle_files[lang].append(sdest)
                     outputs.append(sdest)
+            silent_video = self.assemble(
+                seg_files, None, [],
+                out_name=(f"{self._output_stem('-video-silent')}"
+                          f"-{self.W}x{self.H}.mp4"))
+            merged_video = self.assemble(
+                seg_files, full_mixes[self.language], [],
+                out_name=(f"{self._output_stem(f'-merged-{self.language}')}"
+                          f"-{self.W}x{self.H}.mp4"))
+            outputs = [silent_video, merged_video] + outputs
+            self._verify_all_outputs(silent_video, full_mixes,
+                                     subtitle_files, merged_video)
             for out in outputs:
                 print(f"output terpisah: {out} "
                       f"size={out.stat().st_size}", flush=True)
@@ -5556,7 +7513,8 @@ class Renderer:
         print("81.0% tahap audio: mix narasi + musik + SFX", flush=True)
         audio = self.build_audio()
         print("84.0% tahap subtitle terpisah", flush=True)
-        subtitles = self.build_subtitles()
+        with Phase("subtitle terpisah"):
+            subtitles = self.build_subtitles()
         print("85.0% tahap assembling + final encode", flush=True)
         if self.render_mode == "merge-all":
             # Tepat satu bahasa: narator + subtitle bahasa terpilih
@@ -5566,25 +7524,87 @@ class Renderer:
                                  mux_subtitle=subtitles[1])
         return self.assemble(seg_files, audio, subtitles)
 
+    def _encode_audio_output(self, wav, dest_stem):
+        """Tulis output audio final sesuai config/CLI format.
+        dest_stem tanpa ekstensi; return path .wav/.m4a."""
+        dest = Path(str(dest_stem) + "." + self.audio_format)
+        if self.audio_format == "m4a":
+            return self._encode_m4a(wav, dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".tmp.wav")
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(wav),
+             "-af", f"apad=whole_dur={self.duration:.3f},"
+                    f"atrim=0:{self.duration:.3f}",
+             "-c:a", "pcm_s16le",
+             "-ar", str(self.sample_rate), "-ac", "2", str(tmp)],
+            f"encode wav {dest.name}", total_s=self.duration)
+        dur = probe_dur(tmp)
+        if abs(dur - self.duration) > 0.35:
+            tmp.unlink(missing_ok=True)
+            raise SystemExit(
+                f"wav {dest.name} durasi {dur:.3f} dtk, timeline "
+                f"{self.duration:.3f} dtk")
+        tmp.replace(dest)
+        return dest
+
+    def _encode_m4a(self, wav, dest):
+        """Output audio final .m4a AAC 192kbps stereo (Arthur
+        2026-12-31: untuk YouTube, WAV final terlalu besar).
+        apad+trim persis durasi timeline menangkal priming AAC."""
+        dest = Path(dest); dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".tmp.m4a")
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(wav),
+             "-af", f"apad=whole_dur={self.duration:.3f},"
+                    f"atrim=0:{self.duration:.3f}",
+             "-c:a", "aac", "-b:a", "192k",
+             "-ar", str(self.sample_rate), "-ac", "2",
+             "-movflags", "+faststart", str(tmp)],
+            f"encode m4a {dest.name}", total_s=self.duration)
+        dur = probe_dur(tmp)
+        if abs(dur - self.duration) > 0.35:
+            tmp.unlink(missing_ok=True)
+            raise SystemExit(
+                f"m4a {dest.name} durasi {dur:.3f} dtk, timeline "
+                f"{self.duration:.3f} dtk")
+        tmp.replace(dest)
+        return dest
+
     def run_audio_or_subtitle_only(self):
         self.output_dir.mkdir(parents=True, exist_ok=True)
         import shutil
         outputs = []
+        if self.render_mode == "audio":
+            # Audio-only (Arthur 2026-12-31): video sudah ada, jangan
+            # render segment video sama sekali. Full mix + stem
+            # narator bahasa terpilih (format config) + subtitle.
+            full = self.build_audio(
+                layers="full", language=self.language,
+                out_name=f"mix-full-{self.language}.wav",
+                progress_base=0.0, progress_span=45.0)
+            outputs.append(self._encode_audio_output(
+                full, self.output_dir /
+                self._output_stem(f'-audio-full-{self.language}')))
+            stem = self.build_audio(
+                layers="narrator", language=self.language,
+                out_name=f"mix-narrator-{self.language}.wav",
+                progress_base=45.0, progress_span=45.0)
+            outputs.append(self._encode_audio_output(
+                stem, self.output_dir /
+                self._output_stem(f'-narrator-{self.language}')))
         if self.render_mode == "narrator":
             audio = self.build_audio(
                 layers="narrator",
                 out_name=f"mix-narrator-{self.language}.wav",
                 progress_base=0.0, progress_span=100.0)
-            dest = self.output_dir / f"{self._output_stem()}.wav"
-            shutil.copyfile(audio, dest)
-            outputs.append(dest)
-        if self.render_mode in ("narrator", "subtitle"):
+            outputs.append(self._encode_audio_output(
+                audio, self.output_dir / self._output_stem()))
+        if self.render_mode in ("narrator", "subtitle", "audio"):
             for sub in self.build_subtitles():
                 dest = self.output_dir / (
                     f"{self._output_stem()}-{self.language}{sub.suffix}"
                     if self.render_mode == "subtitle" else
                     f"{self._output_stem()}{sub.suffix}")
-                # narrator: subtitle sejajar nama WAV; subtitle saja:
+                # narrator: subtitle sejajar nama m4a; subtitle saja:
                 # nama memuat bahasa dua kali tidak perlu.
                 if self.render_mode == "subtitle":
                     dest = self.output_dir / f"{self._output_stem()}{sub.suffix}"
@@ -5671,15 +7691,25 @@ def main():
                     help="production=FHD 1920x1080 segmen CRF18 -> final CRF33")
     ap.add_argument("part", nargs="?", default="part1",
                     help="partN sesuai timeline (part1, part2, ...)")
+    ap.add_argument("--project", default=None,
+                    help="folder project group (asset + timeline.json saja); "
+                         "default folder code ini (project lama menyatu)")
     ap.add_argument("--timeline", default=None,
-                    help="default timeline.json (proof: timeline.example.json)")
+                    help="timeline relatif thd --project "
+                         "(default timeline.json; portrait: "
+                         "timeline-portrait.json bila ada)")
+    ap.add_argument("--aspect", choices=["landscape", "portrait"],
+                    default="landscape",
+                    help="landscape 16:9 (default) atau portrait "
+                         "Shorts 9:16 1080x1920, sprite diagonal, "
+                         "latar utuh crop portrait slide kanan-kiri")
     ap.add_argument("--seconds", type=float, default=0,
                     help="batasi durasi (preview default 50)")
     ap.add_argument("--start", type=float, default=0,
                     help="mulai dari detik ini di part (preview potongan representatif)")
     ap.add_argument("--config", default=None,
-                    help="file config render (default config.json root project; "
-                         "resolusi/jobs/CRF/dll diatur di sana)")
+                    help="file config render (default <project>/config.json "
+                         "bila ada, selain itu config.json folder code)")
     ap.add_argument("--width", type=int, default=0,
                     help="lebar output, menang atas config resolution.width "
                          "(draft default 960, preview/proof 1920)")
@@ -5714,13 +7744,17 @@ def main():
                     help="render segment merge-ready tertentu: N atau N-M (1-based)")
     ap.add_argument("--merge-segments", action="store_true",
                     help="merge stream-copy output/segments/<part>/seg*.mp4")
-    ap.add_argument("--language", choices=list(LANGUAGES), default=None,
-                    help="bahasa narasi/subtitle: id atau en "
-                         "(default config.language / timeline)")
+    ap.add_argument("--language", type=normalize_language, default=None,
+                    help="kode bahasa dari timeline audio.languages "
+                         "(id, en, en-gb, fr, ...; default timeline)")
     ap.add_argument("--render-mode", choices=list(RENDER_MODES),
                     default=None,
-                    help="narrator|subtitle|video|merge|all|merge-all "
+                    help="narrator|subtitle|audio|video|merge|all|merge-all "
                          "(default config.render_mode / merge)")
+    ap.add_argument("--audio-format", choices=["wav", "m4a"],
+                    default=None,
+                    help="format output audio final wav|m4a "
+                         "(default config audio.output_format / m4a)")
     ap.add_argument("--dummy-manifest", action="store_true",
                     help="uji scene pendek tanpa manifest narasi "
                          "(timing dummy + narasi silence, bukan final)")
@@ -5734,14 +7768,93 @@ def main():
                     help="CRF segmen (default config encode.segment_crf)")
     ap.add_argument("--final-crf", default="",
                     help="CRF final (default config encode.final_crf)")
+    ap.add_argument("--donation-only", action="store_true",
+                    help="render HANYA potongan thanks donasi terpisah "
+                         "(screenshot assets/donation atau "
+                         "--donation-image), tanpa render video utama; "
+                         "parameter persis final utama untuk gabung "
+                         "ffmpeg -c copy")
+    ap.add_argument("--donation-image", default=None,
+                    help="screenshot donasi eksplisit (relatif project); "
+                         "default semua gambar assets/donation/")
+    ap.add_argument("--donation-narration", default=None,
+                    help="file audio narasi terima kasih opsional "
+                         "untuk potongan thanks")
+    ap.add_argument("--donation-append", action="store_true",
+                    default=None,
+                    help="gabung potongan thanks ke video utama "
+                         "stream-copy sesudah render (file baru "
+                         "*-with-donation.mp4)")
+    ap.add_argument("--bgm-dynamic", action="store_true",
+                    default=None,
+                    help="nyalakan BGM dinamis per mood scene "
+                         "(config bgm.tracks); default ikut "
+                         "config bgm.enabled (mati)")
+    ap.add_argument("--no-bgm-dynamic", action="store_true",
+                    help="matikan BGM dinamis, musik tunggal "
+                         "timeline (Rites) seperti lama")
+    ap.add_argument("--no-donation", action="store_true",
+                    help="matikan potongan thanks walau screenshot ada")
     a = ap.parse_args()
+    if a.language is not None and not is_valid_language(a.language):
+        ap.error(f"--language tidak valid: {a.language!r}")
+    project_root = set_project_root(a.project)
+    if a.donation_only:
+        # Potongan thanks saja: tidak butuh manifest narasi/part,
+        # cukup config generik + musik timeline bila ada.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import donation as don_mod
+        cfg = load_render_config(a.config, project_root)
+        tl = {}
+        _tl = project_root / (a.timeline or "timeline.json")
+        if _tl.is_file():
+            try:
+                tl = json.loads(_tl.read_text())
+            except Exception:
+                tl = {}
+        audio_tl = tl.get("audio") or {}
+        images = don_mod.find_donation_images(
+            project_root, cfg, explicit=a.donation_image)
+        if not images:
+            dcfg = don_mod.donation_config(cfg)
+            print("donasi: tidak ada screenshot di "
+                  f"{dcfg.get('dir') or 'assets/donation'}; "
+                  "tidak ada potongan thanks dibuat, video utama "
+                  "apa adanya")
+            return
+        out = Path(a.out).expanduser() if a.out else (
+            project_root / str(_cfg_get(cfg, "output_dir",
+                                        default="output"))
+            / "thanks-donation-1920x1080.mp4")
+        if not out.is_absolute():
+            out = project_root / out
+        par = don_mod.encode_params(
+            cfg, width=a.width or None, height=a.height or None)
+        if not a.out:
+            out = out.with_name(
+                f"thanks-donation-{par['width']}x{par['height']}.mp4")
+        don_mod.render_thanks_segment(
+            project_root, cfg, out, images,
+            music_file=audio_tl.get("music_file"),
+            music_volume=audio_tl.get("music_gain"),
+            narration_file=a.donation_narration,
+            width=a.width or None, height=a.height or None)
+        print("gabung ke video utama tanpa render ulang:\n"
+              "  printf \"file 'video-utama.mp4'\\n"
+              f"file '{out.name}'\\n\" > gabung.txt\n"
+              "  ffmpeg -f concat -safe 0 -i gabung.txt -c copy "
+              "-movflags +faststart hasil.mp4")
+        return
     # Timeline sederhana timeline.json adalah input renderer dinamis
     # (Arthur 2026-12-23/24); nama lama hanya fallback bila ada.
     if a.timeline:
         timeline = a.timeline
+    elif a.aspect == "portrait" and (
+            project_root / "timeline-portrait.json").exists():
+        timeline = "timeline-portrait.json"
     elif a.mode == "proof":
         timeline = "timeline.example.json"
-    elif (ROOT / "timeline.json").exists():
+    elif (project_root / "timeline.json").exists():
         timeline = "timeline.json"
     elif a.mode in ("production", "draft"):
         timeline = f"timeline-{a.part}.json"
@@ -5750,9 +7863,9 @@ def main():
     # --- Hierarki Part > Context > Scene: grouping Context data
     # cerita di timeline.json parts.<part>.contexts; nomor Context
     # mulai lagi tiap Part, render ./render.sh context part1 1. ---
-    cfg_peek = load_render_config(a.config)
+    cfg_peek = load_render_config(a.config, project_root)
     tl_peek = {}
-    _tlp = ROOT / timeline
+    _tlp = Path(timeline) if os.path.isabs(timeline) else project_root / timeline
     if _tlp.exists():
         try:
             tl_peek = json.loads(_tlp.read_text())
@@ -5764,19 +7877,30 @@ def main():
         raise SystemExit(
             f"part {a.part} tidak ada di timeline; "
             f"tersedia {sorted(tl_peek.get('parts') or {})}")
+    # Pre-flight: tool eksternal + manifest narasi diperiksa SEBELUM
+    # render panjang, supaya tidak gigih 2 jam lalu gagal di akhir.
+    if not (a.list_scenes or a.list_contexts):
+        preflight_env(need_vp9=timeline_uses_webm(tl_peek))
     context_list = normalize_contexts(tl_peek)
-    _lang_peek = str(a.language or cfg_peek.get("language")
-                     or (tl_peek.get("audio") or {}).get(
-                         "default_language") or "en").lower()
-    _spec_peek = ((tl_peek.get("audio") or {}).get("languages") or {}
-                  ).get(_lang_peek) or {}
-    _manifest = ROOT / (_spec_peek.get("narration_manifest")
-                        or (tl_peek.get("audio") or {}).get(
-                            "narration_manifest",
-                            "assets/narration/manifest.json"))
+    _declared_peek = ([c for c, _ in timeline_languages(tl_peek)]
+                      if tl_peek else [])
+    _lang_peek = normalize_language(
+        a.language or cfg_peek.get("language")
+        or (tl_peek.get("audio") or {}).get("default_language") or "")
+    if _lang_peek not in _declared_peek:
+        _lang_peek = _declared_peek[0] if _declared_peek else _lang_peek
+    _manifest = (project_root / manifest_rel_for(
+        tl_peek, _lang_peek, project_root)) if tl_peek else project_root
     if _manifest.exists():
         context_durations(context_list, tl_peek,
                           json.loads(_manifest.read_text()))
+    if not (a.list_scenes or a.list_contexts) and tl_peek:
+        _mode_peek = str(a.render_mode or cfg_peek.get("render_mode")
+                         or "merge").lower()
+        _need_langs = (_declared_peek if _mode_peek == "all"
+                       else [_lang_peek])
+        preflight_manifest(_tlp, tl_peek, _need_langs,
+                           dummy=a.dummy_manifest)
     if a.list_contexts:
         print("Part > Context > Scene (grouping dari timeline.json)")
         print("Penomoran context: mulai lagi tiap Part")
@@ -5851,14 +7975,22 @@ def main():
                  height=a.height, seg_crf=a.seg_crf, final_crf=a.final_crf,
                  config=a.config, scene_sel=scene_sel,
                  context_name=context_name, exact_slice=a.exact_slice,
-                 language=a.language, render_mode=a.render_mode)
+                 language=a.language, render_mode=a.render_mode,
+                 project=a.project, audio_format=a.audio_format,
+                 aspect=a.aspect,
+                 donation=False if a.no_donation else None,
+                 donation_image=a.donation_image,
+                 donation_narration=a.donation_narration,
+                 donation_append=a.donation_append,
+                 bgm_opt=(False if a.no_bgm_dynamic else
+                          True if a.bgm_dynamic else None))
     if a.segment:
         lo, _, hi = a.segment.partition("-")
         for gi in range(int(lo) - 1, int(hi or lo)):
             r.render_merge_ready_segment(gi)
     elif a.merge_segments:
         r.merge_segments(out=a.out or None)
-    elif r.render_mode in ("narrator", "subtitle"):
+    elif r.render_mode in ("narrator", "subtitle", "audio"):
         r.run_audio_or_subtitle_only()
     else:
         r.run_all()

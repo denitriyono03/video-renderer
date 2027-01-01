@@ -21,7 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+CODE_ROOT = Path(__file__).resolve().parent.parent
+ROOT = CODE_ROOT  # default project lama menyatu dengan code
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from timeline_schema import (  # noqa: E402
     RENDERER_VERSION, asset_refs, resolve_ref, validate_timeline)
@@ -129,7 +130,20 @@ def _volume_stats(path):
 
 def scene_durations(tl, root=ROOT):
     """{(part, scene_no): detik} dari manifest narasi, {} bila dummy."""
-    manifest_rel = (tl.get("audio") or {}).get("narration_manifest")
+    _audio = tl.get("audio") or {}
+    _langs = _audio.get("languages") or {}
+    _code = _audio.get("default_language") or next(iter(_langs), None)
+    _spec = _langs.get(_code) or {}
+    manifest_rel = (_spec.get("narration_manifest")
+                    or _audio.get("narration_manifest")
+                    or (f"assets/languages/{_code}/manifest.json"
+                        if _code else None))
+    if manifest_rel and not (root / manifest_rel).is_file():
+        for _old in (f"assets/narration-{_code}/manifest.json",
+                     "assets/narration/manifest.json"):
+            if (root / _old).is_file():
+                manifest_rel = _old
+                break
     if not manifest_rel or not (root / manifest_rel).is_file():
         return {}
     rows = json.loads((root / manifest_rel).read_text())
@@ -317,10 +331,21 @@ def qc_check(root=ROOT, audio_deep=False, require_manifest=True):
     _audio = tl.get("audio") or {}
     _manifests = {}
     for _code, _spec in (_audio.get("languages") or {}).items():
-        if isinstance(_spec, dict) and _spec.get("narration_manifest"):
-            _manifests[_code] = _spec["narration_manifest"]
+        _spec = _spec if isinstance(_spec, dict) else {}
+        _rel = _spec.get("narration_manifest") or (
+            f"{_spec['dir']}/manifest.json" if _spec.get("dir")
+            else f"assets/languages/{_code}/manifest.json")
+        if not (root / _rel).is_file():
+            for _old in (f"assets/narration-{_code}/manifest.json",
+                         "assets/narration/manifest.json"
+                         if _code == "en" else ""):
+                if _old and (root / _old).is_file():
+                    _rel = _old
+                    break
+        _manifests[_code] = _rel
     if not _manifests and _audio.get("narration_manifest"):
-        _manifests["default"] = _audio["narration_manifest"]
+        _manifests[_audio.get("default_language") or "default"] = \
+            _audio["narration_manifest"]
     _rows_by_lang = {}
     for _code, manifest_rel in sorted(_manifests.items()):
       if manifest_rel and (root / manifest_rel).is_file():
@@ -465,7 +490,7 @@ def _scale_alpha(im, opacity):
     return im
 
 
-def _composite_scene(tl, scene, phase, width=480):
+def _composite_scene(tl, scene, phase, width=480, root=ROOT):
     from PIL import Image, ImageDraw
     height = int(width * 9 / 16)
     canvas = Image.new("RGB", (width, height), (40, 50, 80))
@@ -503,7 +528,7 @@ def _composite_scene(tl, scene, phase, width=480):
     # sky layers + celestial di belakang background
     for layer in sky.get("layers") or []:
         fn = layer.get("file") if isinstance(layer, dict) else layer
-        path = ROOT / resolve_ref(tl, "sky", fn)
+        path = root / resolve_ref(tl, "sky", fn)
         if path.is_file():
             if True:
                 im = _open_small(path)
@@ -519,7 +544,7 @@ def _composite_scene(tl, scene, phase, width=480):
     for body in bodies:
         if isinstance(body, str):
             body = {"file": body}
-        path = ROOT / resolve_ref(tl, "celestial", body["file"])
+        path = root / resolve_ref(tl, "celestial", body["file"])
         if path.is_file():
             if True:
                 im = _open_small(path)
@@ -532,7 +557,7 @@ def _composite_scene(tl, scene, phase, width=480):
                     im, (int(body.get("cx", .72) * width - size / 2),
                          int(body.get("cy", .27) * height - size / 2)), im)
     kind = "illustration" if scene.get("illustration") else "background"
-    bg_path = ROOT / resolve_ref(tl, kind, scene["background"])
+    bg_path = root / resolve_ref(tl, kind, scene["background"])
     if bg_path.is_file():
         if True:
             im = _open_small(bg_path)
@@ -565,7 +590,7 @@ def _composite_scene(tl, scene, phase, width=480):
             canvas.paste(im, ((width - im.width) // 2,
                               (height - im.height) // 2), im)
     if scene.get("terrain"):
-        path = ROOT / resolve_ref(tl, "terrain", scene["terrain"])
+        path = root / resolve_ref(tl, "terrain", scene["terrain"])
         if path.is_file():
             if True:
                 im = _open_small(path)
@@ -591,7 +616,7 @@ def _composite_scene(tl, scene, phase, width=480):
         except Exception:
             chars = []
         for char in chars:
-            path = ROOT / char["file"]
+            path = root / char["file"]
             if not path.is_file():
                 continue
             if True:
@@ -639,7 +664,7 @@ def contact_sheet(root=ROOT, out=None, part=None, all_scenes=False,
     sheet = Image.new("RGB", (cols * width, rows * cell_h), (20, 20, 20))
     draw = ImageDraw.Draw(sheet)
     for i, (label, scene, phase) in enumerate(cells):
-        img = _composite_scene(tl, scene, phase, width)
+        img = _composite_scene(tl, scene, phase, width, root)
         x, y = (i % cols) * width, (i // cols) * cell_h
         sheet.paste(img, (x, y + 22))
         draw.text((x + 6, y + 5), label, fill=(255, 230, 160))
@@ -656,23 +681,28 @@ def contact_sheet(root=ROOT, out=None, part=None, all_scenes=False,
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("manifest")
+    manifest = sub.add_parser("manifest")
+    manifest.add_argument("--project", default=None)
     check = sub.add_parser("check")
+    check.add_argument("--project", default=None)
     check.add_argument("--audio-deep", action="store_true")
     check.add_argument("--no-manifest", action="store_true")
     contact = sub.add_parser("contact")
+    contact.add_argument("--project", default=None)
     contact.add_argument("--out", default="")
     contact.add_argument("--part", default="")
     contact.add_argument("--all-scenes", action="store_true")
     contact.add_argument("--width", type=int, default=480)
     args = ap.parse_args()
+    project = (Path(args.project).expanduser().resolve()
+               if getattr(args, "project", None) else ROOT)
     if args.cmd == "manifest":
-        write_manifest()
+        write_manifest(project)
         return 0
     if args.cmd == "check":
-        return qc_check(audio_deep=args.audio_deep,
+        return qc_check(project, audio_deep=args.audio_deep,
                         require_manifest=not args.no_manifest)
-    contact_sheet(out=args.out or None, part=args.part or None,
+    contact_sheet(project, out=args.out or None, part=args.part or None,
                   all_scenes=args.all_scenes, width=args.width)
     return 0
 

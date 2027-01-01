@@ -1,7 +1,11 @@
-import json
+import json, os, sys
 from pathlib import Path
 root=Path(__file__).resolve().parent.parent
-tl=json.load(open(root/'timeline.json')); cfg=json.load(open(root/'config.json'))
+_tlp=Path(os.environ.get('LOTM_TIMELINE') or root/'timeline.json')
+if not _tlp.is_file():
+    print('SKIP test_render_context: timeline project tidak ada (code-only)')
+    sys.exit(0)
+tl=json.load(open(_tlp)); cfg=json.load(open(root/'config.json'))
 assert 'contexts' not in cfg and 'group' not in cfg
 for part in tl['parts'].values():
     seen=[]
