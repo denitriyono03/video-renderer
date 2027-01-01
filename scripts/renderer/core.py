@@ -182,6 +182,37 @@ class CoreMixin:
             raise SystemExit(f"timeline tidak ada: {self.tl_path} "
                              f"(skema: scripts/RENDERER.md; contoh: timeline.example.json)")
         self.tl = json.loads(self.tl_path.read_text())
+        # Asset mapping (v0.08): kunci pendek timeline (mood
+        # horror/funny, background hotel, sprite klein, sfx pintu)
+        # diekspansi ke nama file lengkap dari assets.json project
+        # / config.asset_map / timeline.asset_map. Tanpa mapping
+        # timeline persis seperti v0.07. SFX hanya nama file cue
+        # yang diganti, perilaku/timing/volume tidak diubah.
+        self.asset_map = {}
+        try:
+            _scripts = str(Path(__file__).resolve().parent.parent)
+            if _scripts not in sys.path:
+                sys.path.insert(0, _scripts)
+            from asset_map import (apply_mapping_to_config,
+                                   expand_timeline, load_asset_map)
+            self.asset_map = load_asset_map(
+                self.project_root, cfg=self.cfg, timeline=self.tl)
+            if self.asset_map:
+                self.tl, _map_errors = expand_timeline(
+                    self.tl, self.asset_map)
+                if _map_errors:
+                    raise SystemExit(
+                        "asset mapping hilang:\n  "
+                        + "\n  ".join(_map_errors)
+                        + "\nJalankan ./check.sh --project <folder> "
+                        "untuk daftar lengkap.")
+                self.cfg = apply_mapping_to_config(
+                    self.cfg, self.asset_map)
+                cfg = self.cfg
+        except SystemExit:
+            raise
+        except Exception:
+            self.asset_map = {}
         if self.tl.get("schema") == "story-2":
             if validate_timeline is None:
                 raise SystemExit("scripts/timeline_schema.py tidak ada; "

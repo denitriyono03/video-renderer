@@ -75,7 +75,7 @@
     "fade_seconds": 0.8
   },
   "bgm": {
-    "_keterangan": "BGM dinamis per mood scene. Mood di timeline scene/context/part (mis. \"mood\": \"perang\", \"bgm\": \"off\", \"bgm\": {\"mood\": \"horor\", \"volume\": 0.3}). enabled=false = musik tunggal timeline (Rites) seperti lama; nyalakan sesudah asset BGM direview Arthur dan disalin ke project assets/bgm/. Scene tanpa mood = default_mood/default_track, selain itu Rites timeline.",
+    "_keterangan": "BGM dinamis per mood scene. Mood di timeline scene/context/part (mis. \"mood\": \"horror\"/\"funny\"/\"war\" atau lama \"perang\"/\"horor\", \"bgm\": \"off\", \"bgm\": {\"mood\": \"horror\", \"volume\": 0.3}). Mapping mood->file utama di assets.json project section bgm (contoh assets.example.json); tracks di sini fallback lama dan digabung, mapping menang. enabled=false = musik tunggal timeline (Rites) seperti lama; nyalakan sesudah asset BGM direview Arthur dan disalin ke project assets/bgm/. Scene tanpa mood = default_mood/default_track, selain itu Rites timeline.",
     "enabled": false,
     "crossfade_seconds": 2.5,
     "volume": null,
@@ -123,5 +123,8 @@
         "credit": "Komposisi orisinal Jeane (sintesis prosedural) 2027-01-01; bebas komersial YouTube, tanpa kewajiban kredit pihak ketiga"
       }
     }
+  },
+  "asset_map": {
+    "_keterangan": "Opsional: mapping kunci pendek->file lengkap bisa juga di sini, tapi utama file assets.json di root project (menang atas config). Kategori bgm/background/illustration/terrain/sprite/overlay/sky/celestial/sfx/music/donation. Contoh lengkap assets.example.json."
   }
 }

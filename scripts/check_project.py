@@ -24,6 +24,8 @@ CODE_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from render_v5 import (load_render_config, manifest_duration_mismatches,  # noqa: E402
                        manifest_rel_for, timeline_languages)
+from asset_map import (apply_mapping_to_config, load_asset_map,  # noqa: E402
+                       mapping_errors, mood_errors)
 from timeline_schema import asset_refs, validate_timeline  # noqa: E402
 
 CATEGORY_LABELS = {
@@ -62,6 +64,20 @@ def check_project(project):
     except SystemExit as e:
         errors.append(str(e))
         cfg, config_source = {}, "rusak"
+
+    # Asset mapping (v0.08): assets.json/config/inline. Kunci
+    # pendek timeline yang tidak ada di mapping, file hasil
+    # mapping yang hilang, dan mood tanpa track dilaporkan di
+    # sini sebelum render panjang.
+    try:
+        asset_mapping = load_asset_map(project, cfg=cfg, timeline=tl)
+    except SystemExit as e:
+        errors.append(str(e))
+        asset_mapping = {}
+    if asset_mapping:
+        cfg = apply_mapping_to_config(cfg, asset_mapping)
+        errors.extend(mapping_errors(asset_mapping, project, tl))
+        errors.extend(mood_errors(tl, cfg, asset_mapping))
 
     # BGM dinamis: track config wajib ada di project bila enabled.
     _bgm = cfg.get("bgm") or {}
@@ -164,6 +180,8 @@ def check_project(project):
                         f"{code} vs {base_code}: {msg}")
     info = {"project": str(project), "languages": codes,
             "config_source": config_source,
+            "asset_map": {k: len(v) for k, v in
+                          sorted(asset_mapping.items())},
             "categories": {k: {"total": v["total"],
                                "missing": len(v["missing"])}
                            for k, v in sorted(by_category.items())},
@@ -184,6 +202,10 @@ def main():
               f"{', '.join(info['languages'])}")
         print(f"config: {info['config_source']} "
               "(override per project opsional)")
+        if info.get("asset_map"):
+            print("asset mapping: " + ", ".join(
+                f"{k}={v} kunci" for k, v in info["asset_map"].items())
+                + " (assets.json/config/inline)")
         print(f"part: {', '.join(info['parts'])}; "
               f"scene: {info['scenes']}")
         for cat, stat in info["categories"].items():

@@ -99,10 +99,70 @@ durasi potongan memanjang mengikuti narasi dan subtitle
 SRT+ASS terpisah potongan thanks ditulis sejajar file mp4-nya.
 Tanpa narasi: kartu + musik saja.
 
+## Asset mapping `assets.json` (v0.08)
+
+Timeline cukup menyebut kunci pendek/umum; nama file lengkapnya
+hidup di satu file `assets.json` di root folder project group
+(sejajar `timeline.json`). Ganti file cukup ubah mapping, timeline
+tidak disentuh banyak. Contoh lengkap siap salin:
+`assets.example.json` -> salin jadi `assets.json` di project.
+
+```json
+{
+  "bgm": {
+    "horror": {"file": "assets/bgm/unseen-horrors_kevin-macleod.mp3",
+               "volume": 0.4, "credit": "Kevin MacLeod CC BY 4.0"},
+    "funny": "assets/bgm/sneaky-snitch_kevin-macleod.mp3",
+    "war": "assets/bgm/five-armies_kevin-macleod.mp3",
+    "sad": "assets/bgm/anguish_kevin-macleod.mp3",
+    "tense": "assets/bgm/volatile-reaction_kevin-macleod.mp3",
+    "calm": "assets/bgm/echoes-of-time_kevin-macleod.mp3",
+    "mystery": "assets/bgm/investigations_kevin-macleod.mp3",
+    "epic": "assets/bgm/heroic-age_kevin-macleod.mp3"
+  },
+  "background": {"hotel": "assets/backgrounds/hotel_malam_hujan.png"},
+  "terrain": {"hotel": "assets/terrain/hotel_depan_malam.png"},
+  "sprite": {"klein": "assets/characters/klein/klein_biasa.png"},
+  "overlay": {"hujan": "assets/overlays/rain_window.webm"},
+  "sky": {"malam": "assets/sky/langit_malam_biru.png"},
+  "celestial": {"bulan": "assets/sky/bulan_crimson.png"},
+  "sfx": {"pintu": "assets/sfx/oneshot/door_wood_creak.wav"},
+  "music": {"rites": "assets/music/rites_kevin-macleod.mp3"},
+  "donation": {"saweria": "assets/donation/saweria.png"}
+}
+```
+
+Timeline lalu cukup `"mood": "horror"`, `"background": "hotel"`,
+`"terrain": "hotel"`, `"sprites": [{"file": "klein"}]`,
+`"overlays": [{"file": "hujan"}]`, `"sfx": [{"file": "pintu"}]`,
+`audio.music_file: "rites"`, config `donation.image: "saweria"`.
+
+- Kategori sah: `bgm`, `background`, `illustration`, `terrain`,
+  `sprite`, `overlay`, `sky`, `celestial`, `sfx`, `music`,
+  `donation` (alias `mood`/`latar`/`karakter`/`musik`/`donasi`
+  diterima). Entry teks path, atau object `{file, volume, credit}`.
+- Mood Inggris umum alias ke mood lama bila kunci Inggrisnya
+  tidak didefinisikan (`horror`->`horor`, `funny`->`lucu`,
+  `war`->`perang`, `sad`->`sedih`, `tense`->`tegang`,
+  `calm`->`tenang`, `mystery`->`misteri`, `epic`->`epik`), dan
+  sebaliknya; config `bgm.tracks` lama tetap jalan.
+- Sumber mapping urutan menang: `asset_map` inline timeline <
+  `asset_map`/`assets` di `config.json` < file `assets.json`
+  project (atau file ditunjuk `timeline.assets.mapping_file` /
+  `config.asset_map_file`).
+- Backward compatible: nama file lengkap lama di timeline tetap
+  jalan apa adanya; tanpa `assets.json` perilaku persis v0.07.
+  Mapping SFX hanya mengganti nama file cue, timing/volume/pan/
+  pause SFX tidak diubah.
+- `./check.sh --project <folder>` melaporkan kunci pendek yang
+  tidak ada di mapping, file hasil mapping yang hilang, dan mood
+  tanpa track (bila BGM dinamis enabled), sebelum render panjang.
+
 ## BGM dinamis per mood scene
 
-Musik mengikuti mood adegan (perang/horor/lucu/sedih/tegang/
-tenang/misteri/epik/...), tidak satu track sepanjang video.
+Musik mengikuti mood adegan (horror/funny/war/sad/tense/calm/
+mystery/epic, alias lama perang/horor/lucu/sedih/tegang/tenang/
+misteri/epik), tidak satu track sepanjang video.
 Mood ditulis di timeline per Scene, atau Context/Part sebagai
 warisan (Scene menang):
 
@@ -113,8 +173,9 @@ warisan (Scene menang):
 {"label": "Khusus", "bgm": {"file": "assets/bgm/khusus.flac"}}
 ```
 
-Mapping mood -> track, volume, crossfade, on/off di `config.json`
-section `bgm` (tanpa edit code):
+Mapping mood -> track utama di `assets.json` section `bgm`
+(lihat Asset mapping di atas); volume/crossfade/on/off dan
+fallback track lama di `config.json` section `bgm`:
 
 ```json
 "bgm": {
@@ -143,7 +204,7 @@ section `bgm` (tanpa edit code):
   (`crossfade_seconds`); scene berurutan mood sama digabung
   kontinu tanpa restart; track di-loop seamless bila scene
   lebih panjang. `bgm: "off"` = celah tanpa musik.
-- Mood yang tidak ada di `bgm.tracks` menghentikan render
+- Mood yang tidak ada di `assets.json` bgm / `bgm.tracks` menghentikan render
   dengan laporan (salah ketik ketahuan sebelum render panjang).
   `check.sh` memeriksa file track ada bila BGM dinyalakan.
 - `music_cues` timeline tetap berbunyi di atas BGM dinamis.
@@ -375,7 +436,7 @@ context / speaker subtitle. Semua harus lolos sebelum render.
 ## Warning
 
 - **EN_ID_TIMING_CLAMPED**: durasi turn EN vs ID beda >0,03 dtk di 249/1283 turn (median 0.014 dtk, maks 0.903 dtk) karena atempo EN di-clamp 0,80-1,25; render merge --language id/en sinkron per bahasa, mode all (satu timing video untuk dua stem) tidak dijamin sinkron
-## Arsitektur code (v0.07)
+## Arsitektur code (v0.08)
 
 Code berlapis di `scripts/renderer/` (state, util, config, timeline,
 layout, process, core, video, audio, subtitle, pipeline, cli);

@@ -11,7 +11,13 @@ warisan, Scene menang):
     {"label": "...", "bgm": {"file": "assets/bgm/khusus.flac"}}
 
 Mapping mood -> track + volume/crossfade/on-off di config.json
-section ``bgm`` (configurable, tanpa edit code):
+section ``bgm`` (configurable, tanpa edit code), atau file
+``assets.json`` project section ``bgm`` (kunci mood umum
+horror/funny/war/sad/tense/calm/mystery/epic; lihat
+scripts/asset_map.py). Mood Inggris alias ke mood lama
+(horror->horor, funny->lucu, war->perang, sad->sedih,
+tense->tegang, calm->tenang, mystery->misteri, epic->epik)
+bila kunci Inggrisnya tidak didefinisikan sendiri:
 
     "bgm": {
       "enabled": false,
@@ -49,6 +55,14 @@ BGM_DEFAULTS = {
     "tracks": {},
 }
 OFF_WORDS = {"off", "none", "mati", "tanpa-musik", "silence"}
+# Mood umum Inggris -> mood lama Indonesia (asset mapping v0.08).
+MOOD_ALIASES = {
+    "war": "perang", "battle": "perang", "horror": "horor",
+    "funny": "lucu", "comedy": "lucu", "sad": "sedih",
+    "tense": "tegang", "tension": "tegang", "suspense": "tegang",
+    "calm": "tenang", "peaceful": "tenang", "mystery": "misteri",
+    "mysterious": "misteri", "epic": "epik",
+}
 
 
 def bgm_config(cfg):
@@ -68,7 +82,17 @@ def normalize_mood(value):
 
 def track_spec(bcfg, mood):
     """(file, volume|None, credit|None) untuk mood, atau None."""
-    raw = (bcfg.get("tracks") or {}).get(mood)
+    tracks = bcfg.get("tracks") or {}
+    raw = tracks.get(mood)
+    if raw is None and mood in MOOD_ALIASES:
+        raw = tracks.get(MOOD_ALIASES[mood])
+    if raw is None:
+        # Arah sebaliknya: track didefinisikan kunci Inggris,
+        # mood timeline lama Indonesia.
+        for en, idn in MOOD_ALIASES.items():
+            if idn == mood and en in tracks:
+                raw = tracks[en]
+                break
     if raw is None:
         return None
     if isinstance(raw, str):
@@ -128,7 +152,8 @@ def resolve_scene_bgm(scene, bcfg, default_file=None,
             raise SystemExit(
                 f"BGM dinamis: mood {mood!r} di {label} tidak ada "
                 f"di config bgm.tracks (tersedia: {known or 'kosong'}). "
-                "Tambahkan mapping mood->track di config.json atau "
+                "Tambahkan mapping mood->track di assets.json bgm / "
+                "config.json bgm.tracks atau "
                 "perbaiki mood timeline.")
         file, track_volume, _credit = found
         if volume is None:

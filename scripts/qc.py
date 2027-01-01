@@ -45,6 +45,20 @@ def sha256_file(path):
 def load_timeline(root=ROOT):
     tl = json.loads((root / "timeline.json").read_text())
     validate_timeline(tl)
+    # Kunci pendek asset mapping diekspansi supaya QC/contact
+    # membaca nama file lengkap yang sebenarnya.
+    try:
+        from asset_map import expand_timeline, load_asset_map
+        _mapping = load_asset_map(root, timeline=tl)
+        if _mapping:
+            tl, _errors = expand_timeline(tl, _mapping)
+            if _errors:
+                raise SystemExit("asset mapping hilang:\n  "
+                                 + "\n  ".join(_errors))
+    except SystemExit:
+        raise
+    except Exception:
+        pass
     return tl
 
 

@@ -20,13 +20,14 @@ RENDERER_VERSION = "28.5.0-story2"
 
 ROOT_KEYS = {
     "schema", "renderer_version", "project", "arrangement", "assets",
-    "audio", "subtitle", "sprite_close_pairs", "sky_presets", "parts",
+    "asset_map", "audio", "subtitle", "sprite_close_pairs",
+    "sky_presets", "parts",
 }
 PROJECT_KEYS = {"title", "volume", "group", "chapters", "language", "note"}
 ARRANGEMENT_KEYS = {"date", "basis", "note"}
 ASSET_KEYS = {
     "background_dir", "illustration_dir", "terrain_dir", "character_dir",
-    "sky_dir", "overlay_dir", "sfx_dir", "manifest",
+    "sky_dir", "overlay_dir", "sfx_dir", "manifest", "mapping_file",
 }
 AUDIO_KEYS = {
     "music_file", "music_gain", "sfx_config", "narration_manifest",
@@ -252,9 +253,11 @@ def _validate_bgm(obj, path):
     """Mood/BGM dinamis per Scene/Context/Part (Arthur 2026-12-31).
 
     mood: teks bebas (perang/horor/lucu/sedih/tegang/tenang/
-    misteri/epik/... atau 'off'). bgm: teks mood/'off' atau object
+    misteri/epik, alias umum horror/funny/war/sad/tense/calm/
+    mystery/epic, atau 'off'). bgm: teks mood/'off' atau object
     {mood, file/track override, volume, enabled}. Mapping
-    mood->track ada di config.json bgm.tracks, bukan timeline."""
+    mood->track ada di assets.json bgm / config.json bgm.tracks,
+    bukan timeline (asset_map inline opsional, lihat asset_map.py)."""
     if obj.get("mood") is not None:
         _str(obj["mood"], f"{path}.mood", required=True)
     raw = obj.get("bgm")
@@ -675,6 +678,18 @@ def validate_timeline(timeline, *, root=None, check_assets=False):
     _unknown(assets, ASSET_KEYS, "$.assets")
     for k, v in assets.items():
         _str(v, f"$.assets.{k}", required=True)
+    if tl.get("asset_map") is not None:
+        # Mapping kunci pendek inline (opsional; utama assets.json
+        # project). Struktur divalidasi asset_map.normalize_mapping.
+        try:
+            from asset_map import normalize_mapping
+        except Exception:
+            normalize_mapping = None
+        if normalize_mapping is not None:
+            try:
+                normalize_mapping(tl["asset_map"], "timeline.asset_map")
+            except SystemExit as e:
+                _err("$.asset_map", str(e))
     audio = _obj(tl.get("audio") or {}, "$.audio")
     _unknown(audio, AUDIO_KEYS, "$.audio")
     for k in ("music_file", "sfx_config", "narration_manifest"):
@@ -871,6 +886,17 @@ def asset_refs(tl, root=None):
     Return list dict {path, kind, refs:[path JSON...]} unik per path.
     Narasi dibaca dari audio.narration_manifest bila file-nya ada.
     """
+    # Kunci pendek asset mapping (assets.json/inline) diekspansi
+    # dulu supaya refs menunjuk nama file lengkap sebenarnya.
+    try:
+        from asset_map import expand_timeline, load_asset_map
+        _mapping = load_asset_map(root, timeline=tl)
+        if _mapping:
+            tl, _expand_errors = expand_timeline(tl, _mapping)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
     refs = {}
 
     def add(kind, filename, json_path):

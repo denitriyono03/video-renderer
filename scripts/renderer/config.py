@@ -36,6 +36,22 @@ def load_render_config(path=None, project_root=None):
     if not isinstance(cfg, dict):
         raise SystemExit(f"config render harus object JSON: {p}")
     validate_render_config(cfg, p)
+    # Asset mapping project (assets.json / config.asset_map):
+    # bgm.tracks digabung, donation kunci pendek diekspansi.
+    # Tanpa mapping config persis seperti v0.07.
+    try:
+        import sys as _sys
+        _scripts = str(Path(__file__).resolve().parent.parent)
+        if _scripts not in _sys.path:
+            _sys.path.insert(0, _scripts)
+        from asset_map import apply_mapping_to_config, load_asset_map
+        _mapping = load_asset_map(base, cfg=cfg)
+        if _mapping:
+            cfg = apply_mapping_to_config(cfg, _mapping)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
     return cfg
 
 
@@ -48,7 +64,7 @@ CONFIG_ALLOWED_KEYS = {
     "encode", "audio", "subtitle", "transition",
     "sprite_animation_seconds", "sprite_stagger_seconds", "slide",
     "lighting", "output_dir", "work_dir", "language", "render_mode",
-    "donation", "bgm",
+    "donation", "bgm", "asset_map", "asset_map_file", "assets",
 }
 # Bahasa DINAMIS (Arthur 2026-12-31): daftar bahasa datang dari
 # timeline audio.languages, bukan daftar tetap di code. Minimal 1,
@@ -294,6 +310,22 @@ def validate_render_values(cfg, path="config.json"):
                 raise SystemExit(
                     f"config.json ({path}): bgm.tracks.{_mood} wajib "
                     f"teks path atau object, dapat {_track!r}")
+    for _k in ("asset_map", "assets"):
+        if cfg.get(_k) is not None:
+            try:
+                import sys as _sys
+                _scripts = str(Path(__file__).resolve().parent.parent)
+                if _scripts not in _sys.path:
+                    _sys.path.insert(0, _scripts)
+                from asset_map import normalize_mapping
+                normalize_mapping(cfg[_k], f"config.{_k}")
+            except SystemExit as e:
+                raise SystemExit(f"config.json ({path}): {e}")
+            except Exception:
+                pass
+            break
+    if cfg.get("asset_map_file") is not None:
+        _cfg_text("", "asset_map_file", cfg.get("asset_map_file"), path)
     for _k in ("output_dir", "work_dir"):
         _cfg_text("", _k, cfg.get(_k), path)
     return cfg

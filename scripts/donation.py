@@ -78,6 +78,23 @@ def find_donation_images(project_root, cfg, explicit=None):
     dcfg = donation_config(cfg)
     wanted = explicit or dcfg.get("image")
     if wanted:
+        # Kunci pendek asset mapping donation (assets.json)
+        # diekspansi; path lengkap lama tetap jalan.
+        try:
+            from asset_map import load_asset_map, resolve_value
+            _mapping = load_asset_map(project_root, cfg=cfg)
+            if _mapping:
+                if isinstance(wanted, str):
+                    wanted = resolve_value(_mapping, "donation", wanted)
+                elif isinstance(wanted, list):
+                    wanted = [resolve_value(_mapping, "donation", w)
+                              if isinstance(w, str) else w
+                              for w in wanted]
+        except SystemExit:
+            raise
+        except Exception:
+            pass
+    if wanted:
         if isinstance(wanted, str):
             wanted = [wanted]
         paths = [_project_path(project_root, w) for w in wanted]

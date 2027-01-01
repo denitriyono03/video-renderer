@@ -1,9 +1,13 @@
-# Arsitektur story-video-render v0.07
+# Arsitektur story-video-render v0.08
 
 Restruktur berlapis dari monolit `scripts/render_v5.py` (8.000 baris)
-menjadi package `scripts/renderer/`. Perilaku, output, aturan SFX,
-dan aturan render persis sama dengan v0.06; kode dipindah apa adanya,
-hanya dipecah per tanggung jawab.
+menjadi package `scripts/renderer/` (v0.07). v0.08 menambah asset
+mapping JSON (`scripts/asset_map.py`): kunci pendek/umum di timeline
+(mood horror/funny, background hotel, sprite klein, sfx pintu)
+diekspansi ke nama file lengkap dari `assets.json` project /
+config `asset_map` / inline timeline sebelum renderer membaca
+scene. Tanpa mapping perilaku, output, dan aturan SFX persis v0.07;
+nama file lengkap lama tetap jalan.
 
 ## Peta lapisan
 
@@ -23,7 +27,8 @@ hanya dipecah per tanggung jawab.
 | `renderer/cli.py` | Antarmuka command-line (`main`) |
 | `renderer/facade.py` | `Renderer` = gabungan semua mixin |
 | `scripts/render_v5.py` | Pintu masuk kompatibel: re-export nama lama + CLI |
-| `scripts/bgm.py` | Rencana BGM dynamic/flat Rites |
+| `scripts/asset_map.py` | Asset mapping kunci pendek -> file lengkap (assets.json/config/inline), ekspansi timeline, validasi mapping hilang |
+| `scripts/bgm.py` | Rencana BGM dynamic/flat Rites, alias mood Inggris<->Indonesia |
 | `scripts/donation.py` | Potongan thanks donasi terpisah |
 | `scripts/timeline_schema.py` | Skema + validasi `timeline.json` |
 | `scripts/sfx_config.py` | Tingkat suara SFX dari config project |
@@ -35,6 +40,8 @@ hanya dipecah per tanggung jawab.
 3. `renderer/facade.py` — komposisi Renderer.
 4. Turun ke lapisan yang relevan: video/audio/subtitle/pipeline.
 5. Helper bersama ada di state/util/config/timeline/layout/process.
+6. `scripts/asset_map.py` — ekspansi kunci pendek timeline/config
+   sebelum scene dimuat; `assets.example.json` contoh mapping.
 
 ## Aturan dependensi
 
