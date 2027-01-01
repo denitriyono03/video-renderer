@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import render_v5 as rv  # noqa: E402
 
-SRC = (ROOT / "scripts" / "render_v5.py").read_text()
+SRC = "\n".join(q.read_text() for q in sorted((ROOT / "scripts" / "renderer").glob("*.py")))
 
 
 def make_mp4(path, seconds):

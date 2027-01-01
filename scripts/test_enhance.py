@@ -119,7 +119,7 @@ class TestFlacBatchUniform(unittest.TestCase):
                                  f"{batch} blocksize bukan 4096")
 
     def test_renderer_uses_per_output_encoder_options(self):
-        src = (ROOT / "scripts/render_v5.py").read_text()
+        src = "\n".join(q.read_text() for q in sorted((ROOT / "scripts" / "renderer").glob("*.py")))
         # Opsi encoder harus ditulis PER-OUTPUT (tepat sebelum nama
         # file), bukan sebagai opsi global sekali.
         self.assertIn('"-c:a", "flac", "-frame_size", "4096",\n'

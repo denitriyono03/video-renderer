@@ -375,3 +375,9 @@ context / speaker subtitle. Semua harus lolos sebelum render.
 ## Warning
 
 - **EN_ID_TIMING_CLAMPED**: durasi turn EN vs ID beda >0,03 dtk di 249/1283 turn (median 0.014 dtk, maks 0.903 dtk) karena atempo EN di-clamp 0,80-1,25; render merge --language id/en sinkron per bahasa, mode all (satu timing video untuk dua stem) tidak dijamin sinkron
+## Arsitektur code (v0.07)
+
+Code berlapis di `scripts/renderer/` (state, util, config, timeline,
+layout, process, core, video, audio, subtitle, pipeline, cli);
+`scripts/render_v5.py` pintu masuk kompatibel. Peta lengkap:
+[ARCHITECTURE.md](ARCHITECTURE.md).

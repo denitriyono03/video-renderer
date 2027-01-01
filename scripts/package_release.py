@@ -22,7 +22,7 @@ from pathlib import Path
 
 CODE_ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_FILES = ["render.sh", "check.sh", "test.sh", "README.md",
-                 "config.json", "VERSION", "CLAUDE-CONTEXT.md"]
+                 "config.json", "VERSION", "CLAUDE-CONTEXT.md", "ARCHITECTURE.md"]
 INCLUDE_DIRS = ["scripts"]
 EXCLUDE_PARTS = {"__pycache__"}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo"}

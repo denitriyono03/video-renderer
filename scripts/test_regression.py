@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import render_v5 as rv  # noqa: E402
+from renderer import util as _util  # noqa: E402
 from timeline_schema import RENDERER_VERSION  # noqa: E402
 
 INTEGRATION = os.environ.get("LOTM_INTEGRATION") == "1"
@@ -228,7 +229,7 @@ class TestSfxRanges(unittest.TestCase):
         self.assertEqual(rain, [(0, 50), (100, 200)])
 
     def test_split_labels_unique_across_files(self):
-        src = (ROOT / "scripts/render_v5.py").read_text()
+        src = "\n".join(q.read_text() for q in sorted((ROOT / "scripts" / "renderer").glob("*.py")))
         self.assertIn('labs = [f"sfxsrc{fi}_{j}"', src)
         self.assertNotIn("hash((fn", src)
 
@@ -257,7 +258,7 @@ class TestGradeCeiling(unittest.TestCase):
         self.assertIn("gamma=1.080", out)
 
     def test_sky_celestial_grade_also_clamped(self):
-        src = (ROOT / "scripts/render_v5.py").read_text()
+        src = "\n".join(q.read_text() for q in sorted((ROOT / "scripts" / "renderer").glob("*.py")))
         self.assertIn("_lighting_floor(sc['sky_grade'])", src)
         self.assertIn("_lighting_floor(sc['celestial_grade'])", src)
 
@@ -281,7 +282,7 @@ class TestTerrain(unittest.TestCase):
     def test_bg_travel_reads_belakang_layer(self):
         # Bug terrain hilang: bg_travel hanya membaca layer depan,
         # padahal terrain standar sekarang di belakang (bawah sprite).
-        src = (ROOT / "scripts/render_v5.py").read_text()
+        src = "\n".join(q.read_text() for q in sorted((ROOT / "scripts" / "renderer").glob("*.py")))
         m = re.search(r"def bg_travel\(.*?\n    def ", src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
@@ -308,11 +309,11 @@ class TestFcOptProbe(unittest.TestCase):
     menghapusnya. fc_opt harus probe capability, bukan versi."""
 
     def setUp(self):
-        self._saved = rv._FC_OPT
-        rv._FC_OPT = None
+        self._saved = _util._FC_OPT
+        _util._FC_OPT = None
 
     def tearDown(self):
-        rv._FC_OPT = self._saved
+        _util._FC_OPT = self._saved
 
     def _probe(self, stderr, rc=8):
         from unittest import mock
@@ -392,7 +393,7 @@ class TestSubtitleTiming(unittest.TestCase):
 class TestAudioSourceInvariants(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.src = (ROOT / "scripts/render_v5.py").read_text()
+        cls.src = "\n".join(q.read_text() for q in sorted((ROOT / "scripts" / "renderer").glob("*.py")))
 
     def test_flac_uniform_and_raw_guard(self):
         # Akar bug scene18-19: max_blocksize FLAC file pertama jadi
