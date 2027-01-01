@@ -90,31 +90,31 @@ case "$PART" in
     # ./render.sh donation --project ../group-02 [--donation-image assets/donation/x.png]
     # Potongan thanks terpisah saja, tanpa render video utama.
     shift
-    exec python3 scripts/render_v5.py production part1 --project "$PROJECT" --donation-only "$@"
+    exec python3 -m app.controller.cli production part1 --project "$PROJECT" --donation-only "$@"
     ;;
   list-scenes)
     shift; PART="${1:-part1}"
-    exec python3 scripts/render_v5.py production "$PART" --project "$PROJECT" --list-scenes
+    exec python3 -m app.controller.cli production "$PART" --project "$PROJECT" --list-scenes
     ;;
   qc)
     shift
-    exec python3 scripts/qc.py check --project "$PROJECT" "$@"
+    exec python3 -m app.controller.qc check --project "$PROJECT" "$@"
     ;;
   contact)
     shift
-    exec python3 scripts/qc.py contact --project "$PROJECT" "$@"
+    exec python3 -m app.controller.qc contact --project "$PROJECT" "$@"
     ;;
   manifest)
     shift
-    exec python3 scripts/qc.py manifest --project "$PROJECT" "$@"
+    exec python3 -m app.controller.qc manifest --project "$PROJECT" "$@"
     ;;
   list-contexts)
     shift; PART="${1:-part1}"
     case "$PART" in part[1-9]|part[1-9][0-9]) ;; *) echo "pakai: ./render.sh list-contexts [partN]" >&2; exit 2 ;; esac
     if [ $# -gt 0 ]; then
-      exec python3 scripts/render_v5.py production "$PART" --project "$PROJECT" --list-contexts
+      exec python3 -m app.controller.cli production "$PART" --project "$PROJECT" --list-contexts
     else
-      exec python3 scripts/render_v5.py production part1 --project "$PROJECT" --list-contexts --list-all-contexts
+      exec python3 -m app.controller.cli production part1 --project "$PROJECT" --list-contexts --list-all-contexts
     fi
     ;;
   *) echo "pakai: ./render.sh part1 | part2 | donation | context part1 1 | context part1 1-3 | context part2 1,2,3 | scene part1 3 | list-scenes part1 | list-contexts [partN]" >&2; exit 2 ;;
@@ -145,4 +145,4 @@ echo "FHD final: config resolution 1920x1080, ./render.sh part1 lalu terpisah pa
 echo "Jangan jalankan part lain bersamaan. Terputus? Jalankan perintah sama lagi, checkpoint resume (segmen selesai di-skip)."
 # EXTRA = --scenes/--context hasil parsing di atas (tanpa spasi di nilai)
 # shellcheck disable=SC2086
-exec python3 scripts/render_v5.py production "$PART" --project "$PROJECT" $EXTRA "$@"
+exec python3 -m app.controller.cli production "$PART" --project "$PROJECT" $EXTRA "$@"

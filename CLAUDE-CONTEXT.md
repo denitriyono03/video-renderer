@@ -1,6 +1,6 @@
 # LOTM renderer — konteks enhance (2026-12-28, code terbaru Group 14)
 
-Code-only package: scripts/ + config.json + timeline.json contoh nyata (Group 14) + README + shell wrappers. Aset/narasi tidak disertakan.
+Code-only package: app/ (controller/service/repository/model/util) + tests/ + config.json + timeline.json contoh nyata (Group 14) + README + shell wrappers. Aset/narasi tidak disertakan.
 
 ## Aturan yang tidak boleh berubah hasil visual/audio-nya
 - timeline.json sumber kebenaran cerita; config.json hanya variabel generik rendering. Code harus tetap dinamis dari timeline/config, tidak hardcode scene/aset.
@@ -21,7 +21,7 @@ Code-only package: scripts/ + config.json + timeline.json contoh nyata (Group 14
 
 ## Status enhance (2026-12-30, lanjutan)
 
-Sudah dikerjakan (semua dengan test di scripts/test_enhance.py, ikut
+Sudah dikerjakan (semua dengan test di tests/test_enhance.py, ikut
 ./test.sh):
 
 1. Kecepatan: normalisasi FLAC narasi batch (opsi encoder PER-OUTPUT),

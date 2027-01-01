@@ -15,18 +15,19 @@ if [ -n "$PROJECT" ]; then
   LOTM_TIMELINE="$(cd "$PROJECT" && pwd)/timeline.json"
   export LOTM_TIMELINE
 fi
-python3 -m unittest scripts.test_regression -v
-python3 -m unittest scripts.test_enhance -v
-python3 scripts/test_story2.py
-python3 scripts/test_render_context.py
-python3 scripts/test_speaker_subtitle.py
-python3 -m unittest scripts.test_fix_port -v
-python3 -m unittest scripts.test_all_3lang -v
-python3 -m unittest scripts.test_story_layout -v
-python3 -m unittest scripts.test_donation -v
-python3 -m unittest scripts.test_bgm -v
-python3 -m unittest scripts.test_asset_map -v
-python3 -m unittest scripts.test_portrait -v
+python3 -m unittest tests.test_regression -v
+python3 -m unittest tests.test_enhance -v
+python3 tests/test_story2.py
+python3 tests/test_render_context.py
+python3 tests/test_speaker_subtitle.py
+python3 -m unittest tests.test_fix_port -v
+python3 -m unittest tests.test_all_3lang -v
+python3 -m unittest tests.test_story_layout -v
+python3 -m unittest tests.test_donation -v
+python3 -m unittest tests.test_bgm -v
+python3 -m unittest tests.test_asset_map -v
+python3 -m unittest tests.test_mixin_signatures -v
+python3 -m unittest tests.test_portrait -v
 if [ -n "$PROJECT" ]; then
-  python3 scripts/check_project.py --project "$PROJECT"
+  python3 -m app.controller.check_project --project "$PROJECT"
 fi

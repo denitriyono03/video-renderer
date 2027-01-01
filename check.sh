@@ -40,11 +40,12 @@ import json, os, sys
 from pathlib import Path
 root = Path(os.environ["PROJECT"])
 code = Path(os.environ["CODE_DIR"])
-sys.path.insert(0, str(code / "scripts"))
+sys.path.insert(0, str(code))
 tl = json.loads((root / "timeline.json").read_text())
-from timeline_schema import RENDERER_VERSION, validate_timeline
+from app.repository.timeline_schema import (RENDERER_VERSION,
+                                        validate_timeline)
 validate_timeline(tl)
-from render_v5 import (load_render_config, normalize_contexts,
+from app import (load_render_config, normalize_contexts,
                        timeline_languages, validate_render_config)
 cfg = load_render_config(None, root)
 langs = [c for c, _ in timeline_languages(tl)]
@@ -68,13 +69,13 @@ print(f"OK   config.json rendering generik {res.get('width',1920)}x"
       f"language={cfg.get('language','en')} render_mode={cfg.get('render_mode','merge')}")
 PY
 
-if python3 scripts/check_project.py --project "$PROJECT"; then
+if python3 -m app.controller.check_project --project "$PROJECT"; then
   ok "check dinamis timeline+asset+bahasa lolos"
 else
   bad "check dinamis project gagal (asset hilang per kategori di atas)"
 fi
 
-if python3 -m unittest scripts.test_regression >/dev/null 2>&1; then
+if python3 -m unittest tests.test_regression >/dev/null 2>&1; then
   ok "unit/regression test renderer lolos (./test.sh untuk detail)"
 else
   bad "unit/regression test gagal — jalankan ./test.sh"
@@ -83,7 +84,7 @@ fi
 QC_ARGS=""
 [ -f "$PROJECT/asset-manifest.json" ] || QC_ARGS="--no-manifest"
 # shellcheck disable=SC2086
-if python3 scripts/qc.py check --project "$PROJECT" $QC_ARGS "$@"; then
+if python3 -m app.controller.qc check --project "$PROJECT" $QC_ARGS "$@"; then
   ok "QC schema+manifest+lint lolos"
 else
   bad "QC gagal (lihat GAGAL di atas; manifest: ./render.sh manifest)"
@@ -94,9 +95,9 @@ import json, os, sys
 from pathlib import Path
 root = Path(os.environ["PROJECT"])
 code = Path(os.environ["CODE_DIR"])
-sys.path.insert(0, str(code / "scripts"))
-from timeline_schema import asset_refs
-from validate_assets import validate_paths
+sys.path.insert(0, str(code))
+from app.repository.timeline_schema import asset_refs
+from app.service.validate_assets import validate_paths
 tl = json.loads((root / "timeline.json").read_text())
 paths = [root / r["path"] for r in asset_refs(tl, root)
          if r["path"].endswith(".png") and (root / r["path"]).is_file()]

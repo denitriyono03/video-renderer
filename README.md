@@ -20,6 +20,19 @@ Folder group hanya berisi asset group itu + `timeline.json`
 tanpa itu config generik folder code yang dipakai). Tidak ada copy
 code per group: perubahan code cukup download zip terbaru.
 
+Struktur code di dalam zip:
+
+```
+story-video-render/
+  render.sh  check.sh  test.sh   entry pemakai
+  app/controller/   CLI render/check/QC + tools
+  app/service/      logika render video/audio/subtitle/bgm/donation
+  app/repository/   baca timeline/config/asset mapping/manifest
+  app/model/        state + konstanta bersama
+  app/util/         helper file/gambar, ffmpeg, checkpoint
+  tests/            unit test, terpisah dari code produksi
+```
+
 ## Bahasa dinamis
 
 Daftar bahasa datang dari `timeline.json` `audio.languages`:
@@ -39,8 +52,8 @@ assets/languages/en-gb/manifest.json + ...
 tetap dibaca. Migrasi layout lama (dry-run dulu, selalu):
 
 ```sh
-python3 scripts/migrate_project_layout.py --project ../group-02
-python3 scripts/migrate_project_layout.py --project ../group-02 --apply --remove-code
+python3 -m app.controller.migrate_project_layout --project ../group-02
+python3 -m app.controller.migrate_project_layout --project ../group-02 --apply --remove-code
 ```
 
 ## Mode render
@@ -212,8 +225,8 @@ fallback track lama di `config.json` section `bgm`:
 ## Paket versi baru
 
 ```sh
-python3 scripts/package_release.py          # paket versi VERSION
-python3 scripts/package_release.py --bump   # minor +1, paket baru
+python3 -m app.controller.package_release          # paket versi VERSION
+python3 -m app.controller.package_release --bump   # minor +1, paket baru
 ```
 
 Zip berisi code saja, tanpa asset/timeline group.
@@ -426,7 +439,7 @@ Rentang longgar (config lama Group 1-21 tetap jalan): supersample
 ### Test
 
 `./test.sh` = 38 test regresi existing + 43 test enhance
-(`scripts/test_enhance.py`, sekarang ikut `./test.sh`) + test story2 /
+(`tests/test_enhance.py`, sekarang ikut `./test.sh`) + test story2 /
 context / speaker subtitle. Semua harus lolos sebelum render.
 
 ## Blocker exact
@@ -436,9 +449,11 @@ context / speaker subtitle. Semua harus lolos sebelum render.
 ## Warning
 
 - **EN_ID_TIMING_CLAMPED**: durasi turn EN vs ID beda >0,03 dtk di 249/1283 turn (median 0.014 dtk, maks 0.903 dtk) karena atempo EN di-clamp 0,80-1,25; render merge --language id/en sinkron per bahasa, mode all (satu timing video untuk dua stem) tidak dijamin sinkron
-## Arsitektur code (v0.08)
+## Arsitektur code (v0.10)
 
-Code berlapis di `scripts/renderer/` (state, util, config, timeline,
-layout, process, core, video, audio, subtitle, pipeline, cli);
-`scripts/render_v5.py` pintu masuk kompatibel. Peta lengkap:
-[ARCHITECTURE.md](ARCHITECTURE.md).
+Struktur folder mirip framework MVC: code produksi di package
+`app/` (`controller/` CLI, `service/` logika render,
+`repository/` baca timeline/config/asset mapping, `model/` state,
+`util/` helper ffmpeg/file), unit test terpisah di `tests/`.
+Entry pemakai tetap `./render.sh`, `./check.sh`, `./test.sh`.
+Peta lengkap: [ARCHITECTURE.md](ARCHITECTURE.md).
